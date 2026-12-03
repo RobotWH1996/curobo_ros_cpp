@@ -382,7 +382,7 @@ void validate_dynamics(const Trajectory &tr, const std::vector<std::string> &arm
                                     double jerk) {
     const auto verify = [&](const char *quantity, double measured, double limit) {
       if (std::abs(measured) > limit * 1.015 + 1e-5)
-        throw std::runtime_error(std::string("trajectory ") + quantity + " limit exceeded " +
+        throw TrajectoryCandidateRejected(std::string("trajectory ") + quantity + " limit exceeded " +
                                  arm[i] + " | time=" + std::to_string(time) +
                                  " s | value=" + std::to_string(measured) +
                                  " | absolute_limit=" + std::to_string(limit));
@@ -403,10 +403,10 @@ void stretch_trajectory(Trajectory &trajectory, double scale) {
 
 namespace {
 // Derivatives in normalized segment time u. Each interval owns both endpoint extrema.
-std::array<double, 3> segment_dynamic_peaks(const Eigen::MatrixXd &c, size_t joint) {
-  const double velocity_start = c(joint, 1), acceleration_start = 2. * c(joint, 2),
-               jerk_start = 6. * c(joint, 3), jerk_linear = 24. * c(joint, 4),
-               jerk_quadratic = 60. * c(joint, 5);
+std::array<double, 3> segment_dynamic_peaks(const JointPoly &poly) {
+  const double velocity_start = poly.c1, acceleration_start = 2. * poly.c2,
+               jerk_start = 6. * poly.c3, jerk_linear = 24. * poly.c4,
+               jerk_quadratic = 60. * poly.c5;
   const auto velocity = [&](double u) {
     return (((jerk_quadratic / 12. * u + jerk_linear / 6.) * u + jerk_start / 2.) * u +
             acceleration_start) * u + velocity_start;
@@ -465,14 +465,13 @@ double retime_dynamics(Trajectory &trajectory, const std::vector<std::string> &a
   check_time(trajectory);
   const auto selected = columns(trajectory, arm);
   double scale = 1.;
-  Eigen::MatrixXd coefficients;
+  std::vector<JointPoly> polys;
   for (size_t i = 1; i < trajectory.points.size(); ++i) {
     const auto &first = trajectory.points[i - 1], &last = trajectory.points[i];
     const double h = seconds(last.time_from_start) - seconds(first.time_from_start);
-    segment_coefficients(first, last, h, coefficients);
-    if (!coefficients.allFinite()) throw std::runtime_error("nonfinite trajectory polynomial");
+    selected_segment_polys(first, last, h, selected, polys);
     for (size_t j = 0; j < selected.size(); ++j) {
-      const auto [velocity, acceleration, jerk] = segment_dynamic_peaks(coefficients, selected[j]);
+      const auto [velocity, acceleration, jerk] = segment_dynamic_peaks(polys[j]);
       scale = std::max({scale, velocity / limits.velocity[j] / h,
                         std::sqrt(acceleration / limits.acceleration[j]) / h,
                         std::cbrt(jerk / limits.jerk[j]) / h});
@@ -499,26 +498,14 @@ std::pair<double, size_t> retiming_peak(const Trajectory &trajectory,
     const double h = t1 - t0;
     const double inv_h = 1. / h, inv_h2 = inv_h * inv_h, inv_h3 = inv_h2 * inv_h;
     selected_segment_polys(trajectory.points[i], trajectory.points[i + 1], h, selected, polys);
-    for (int sample = 0; sample < 9; ++sample) {
-      const double u = sample * (1. / 8.);
-      const double u2 = u * u, u3 = u2 * u, u4 = u2 * u2;
-      for (size_t j = 0; j < selected.size(); ++j) {
-        const auto &p = polys[j];
-        const double velocity =
-            std::abs((p.c1 + 2. * p.c2 * u + 3. * p.c3 * u2 + 4. * p.c4 * u3 + 5. * p.c5 * u4) * inv_h) /
-            limits.velocity[j];
-        const double acceleration =
-            std::abs((2. * p.c2 + 6. * p.c3 * u + 12. * p.c4 * u2 + 20. * p.c5 * u3) * inv_h2) /
-            limits.acceleration[j];
-        const double jerk =
-            std::abs((6. * p.c3 + 24. * p.c4 * u + 60. * p.c5 * u2) * inv_h3) /
-            limits.jerk[j];
-        if (velocity <= 1. && acceleration <= 1. && jerk <= 1.) continue;
-        const double ratio = std::max({velocity, std::sqrt(acceleration), std::cbrt(jerk)});
-        if (ratio > 1.005 && ratio * 1.02 > worst_ratio) {
-          worst_ratio = ratio * 1.02;
-          worst_index = i;
-        }
+    for (size_t j = 0; j < selected.size(); ++j) {
+      const auto [velocity, acceleration, jerk] = segment_dynamic_peaks(polys[j]);
+      const double ratio = std::max({velocity * inv_h / limits.velocity[j],
+                                     std::sqrt(acceleration * inv_h2 / limits.acceleration[j]),
+                                     std::cbrt(jerk * inv_h3 / limits.jerk[j])});
+      if (ratio > 1.001 && ratio * 1.02 > worst_ratio) {
+        worst_ratio = ratio * 1.02;
+        worst_index = i;
       }
     }
   }
@@ -683,7 +670,7 @@ BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
     }
     const auto [worst_ratio, worst_index] = retiming_peak(result, selected, limits);
     if (worst_ratio <= 1.001) break;
-    if (iteration == 23) throw std::runtime_error("local retiming failed dynamic limits");
+    if (iteration == 23) throw TrajectoryCandidateRejected("local retiming failed dynamic limits");
     const double left = seconds(base.points[worst_index].time_from_start),
                  right = seconds(base.points[worst_index + 1].time_from_start),
                  center = (left + right) * .5;

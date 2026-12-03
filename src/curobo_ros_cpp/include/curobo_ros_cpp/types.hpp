@@ -131,4 +131,12 @@ struct PlanResult {
   Trajectory trajectory;    // 规划轨迹。仅求 IK 时含一个关节点
   Timing timing;            // 求解器填充的阶段耗时和尝试次数
 };
+
+struct ContactPathFailure : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct TrajectoryCandidateRejected : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 }  // namespace curobo_ros_cpp

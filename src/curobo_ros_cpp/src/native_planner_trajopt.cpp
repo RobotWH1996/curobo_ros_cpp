@@ -2,6 +2,7 @@
 // 执行轨迹优化、图搜索回退、预热与轨迹验收。
 #include "curobo_ros_cpp/detail/native_planner_group.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <iterator>
@@ -14,10 +15,6 @@
 
 namespace curobo_ros_cpp {
 namespace {
-struct TrajectoryCandidateRejected : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
-
 std::string timeopt_capacity_note(const curobo::robot::TimeOptCapacityDiagnostics &diagnostics) {
   if (diagnostics.overflow_seeds == 0) return {};
   std::ostringstream note;
@@ -26,6 +23,38 @@ std::string timeopt_capacity_note(const curobo::robot::TimeOptCapacityDiagnostic
        << " 点，最多需要 " << diagnostics.max_required_samples
        << " 点，最长内部时长 " << std::fixed << std::setprecision(2)
        << diagnostics.max_duration_sec << " s）。";
+  return note.str();
+}
+
+std::string timeopt_candidate_note(
+    const std::vector<curobo::robot::TimeOptCandidateDiagnostics> &candidates) {
+  using namespace curobo::robot;
+  const std::array<std::pair<uint32_t, const char *>, 10> reasons{{
+      {TIMEOPT_DENSE_WORLD, "环境碰撞"}, {TIMEOPT_DENSE_SELF, "自碰撞"},
+      {TIMEOPT_DENSE_POSITION, "关节位置越限"}, {TIMEOPT_DENSE_VELOCITY, "关节速度越限"},
+      {TIMEOPT_DENSE_ACCELERATION, "关节加速度越限"}, {TIMEOPT_DENSE_JERK, "关节加加速度越限"},
+      {TIMEOPT_DENSE_EFFORT, "关节力矩越限"}, {TIMEOPT_DENSE_TOOL_PATH, "工具路径偏差越限"},
+      {TIMEOPT_DENSE_NONFINITE, "数值非有限"}, {TIMEOPT_DENSE_COLLISION_LIMIT, "碰撞代价总和越限"},
+  }};
+  std::ostringstream note;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto &candidate = candidates[i];
+    if (!candidate.active) continue;
+    note << " ｜ 候选 " << i + 1 << " 位姿=" << (candidate.pose_valid ? "通过" : "拒绝")
+         << " TimeOpt=" << (candidate.timeopt_valid ? "通过" : "拒绝")
+         << " 采样点=" << candidate.samples << " 时长=" << candidate.duration_sec << " s";
+    if (candidate.samples <= 0) {
+      note << " 稠密验收=无有效采样";
+      continue;
+    }
+    if (candidate.dense_reasons == 0) {
+      note << " 稠密验收=通过";
+      continue;
+    }
+    note << " 稠密验收=拒绝";
+    for (const auto &[flag, label] : reasons)
+      if (candidate.dense_reasons & flag) note << ' ' << label;
+  }
   return note.str();
 }
 
@@ -107,17 +136,24 @@ Trajectory NativePlanner::output(Group &group, bool scaled) {
 PlanResult NativePlanner::solve(Group &group, const JointMap &state,
                                 const std::vector<std::vector<float>> &goals, int attempts,
                                 bool pose, bool allow_graph, bool rrt_on_first_attempt,
-                                CandidateValidation validation) {
+                                CandidateValidation validation, bool upright_preference_active) {
   PlanResult result;
   const bool mesh_along_path = validation == CandidateValidation::MeshAlongPath;
   const auto current = positions(group, state);
   group.start.upload(current);
   std::vector<float> prm_goal;
   std::vector<float> failed_direct_goals;
+  std::vector<std::vector<float>> upright_direct_goals;
+  const bool rrt_enabled = allow_graph && settings.graph == "rrt";
+  int upright_direct_solves = 0;
   int total_rrt_calls = 0;
   const auto logger = rclcpp::get_logger("curobo_motion_planning_node");
   std::string last_failure = "未能生成可执行轨迹。";
+  std::string rejected_start_detail;
   for (int attempt = 0; attempt < attempts; ++attempt) {
+    const bool retry_without_upright = upright_preference_active && upright_direct_solves == 1;
+    const bool graph_only = upright_preference_active && upright_direct_solves >= 2;
+    if (graph_only && !rrt_enabled) break;
     auto reject = [&](std::string reason) {
       last_failure = std::move(reason);
       RCLCPP_DEBUG(logger, "【OPT 规划】%s的%s规划第 %d 次尝试失败，共允许尝试 %d 次。%s",
@@ -126,7 +162,10 @@ PlanResult NativePlanner::solve(Group &group, const JointMap &state,
     };
     result.timing.attempts = attempt + 1;
     std::vector<std::vector<float>> valid_goals = goals;
-    if (pose) {
+    if ((retry_without_upright || (graph_only && total_rrt_calls == 0)) &&
+        !upright_direct_goals.empty()) {
+      valid_goals = upright_direct_goals;
+    } else if (pose) {
       const auto before = Clock::now();
       group.ik_current.upload(current);
       curobo::robot::IkSolveRequest ik;
@@ -188,6 +227,15 @@ PlanResult NativePlanner::solve(Group &group, const JointMap &state,
       reject("请求没有提供关节目标。");
       continue;
     }
+    if (upright_preference_active && pose && upright_direct_solves == 0)
+      upright_direct_goals = valid_goals;
+    if (retry_without_upright) {
+      group.planner->set_tool_upright(std::vector<float>(group.tools, 0.F),
+                                      std::vector<float>(group.tools, 1.F));
+      failed_direct_goals.clear();
+      RCLCPP_INFO(logger, "【OPT · 竖直偏好】group=%s ｜ 取消偏好后重试直解 ｜ 上次失败：%s",
+                  group.name.c_str(), last_failure.c_str());
+    }
     std::vector<float> packed;
     for (int seed = 0; seed < group.seeds; ++seed) {
       const auto &q = valid_goals[seed % valid_goals.size()];
@@ -214,14 +262,18 @@ PlanResult NativePlanner::solve(Group &group, const JointMap &state,
     request.trajectory_dt = group.trajectory_dt.get();
     request.finetune_attempts = settings.finetune;
     request.outer_iterations = -1;
-    request.allow_rrt = allow_graph && settings.graph == "rrt" &&
-                        (attempt > 0 || rrt_on_first_attempt);
-    const bool skip_direct = request.allow_rrt && packed == failed_direct_goals;
+    request.allow_rrt = rrt_enabled && (upright_preference_active
+                                          ? graph_only : attempt > 0 || rrt_on_first_attempt);
+    const bool skip_direct = request.allow_rrt && (graph_only || packed == failed_direct_goals);
     request.attempt_direct_trajectory_optimization = !skip_direct;
-    if (skip_direct)
+    if (graph_only)
+      RCLCPP_INFO(logger, "【OPT · 竖直偏好】group=%s ｜ 直解尝试结束，进入 RRT",
+                  group.name.c_str());
+    else if (skip_direct)
       RCLCPP_INFO(logger, "【OPT · 重试】group=%s ｜ 尝试=%d ｜ 关节候选相同，直接进入 RRT",
                   group.name.c_str(), attempt + 1);
     const auto before = Clock::now();
+    if (upright_preference_active && !graph_only) ++upright_direct_solves;
     group.planner->plan_optimized(request, /*reset_rrt_samples=*/attempt == 0 || !request.allow_rrt);
     const bool success = group.success.host(1).front() != 0;
     if (!success && !skip_direct) failed_direct_goals = std::move(packed);
@@ -240,20 +292,42 @@ PlanResult NativePlanner::solve(Group &group, const JointMap &state,
     if (!success) {
       if (allow_graph && prm_goal.empty()) prm_goal = valid_goals.front();
       const auto cap_note = timeopt_capacity_note(group.planner->last_timeopt_capacity_diagnostics());
+      const auto candidate_note =
+          timeopt_candidate_note(group.planner->last_timeopt_candidate_diagnostics());
+      const auto diagnostics = group.planner->last_rrt_diagnostics();
+      const bool optimized_rrt_path = rrt_calls > 0 && diagnostics.paths_found > 0;
       if (!cap_note.empty())
-        RCLCPP_WARN(logger, "【OPT · 缓冲容量】group=%s ｜ 尝试=%d ｜%s",
-                    group.name.c_str(), attempt + 1, cap_note.c_str());
+        RCLCPP_WARN(logger, "【OPT · 缓冲容量】group=%s ｜ 尝试=%d ｜ 阶段=%s ｜%s",
+                    group.name.c_str(), attempt + 1, optimized_rrt_path ? "RRT → TrajOpt" : "直接 TrajOpt",
+                    cap_note.c_str());
       if (rrt_calls > 0) {
-        const auto diagnostics = group.planner->last_rrt_diagnostics();
-        reject(rrt_failure(diagnostics) + cap_note);
-        if (diagnostics.paths_found > 0) {
+        auto reason = rrt_failure(diagnostics);
+        if (diagnostics.valid_pairs == 0 && diagnostics.invalid_starts > 0) {
+          if (rejected_start_detail.empty())
+            rejected_start_detail = configuration_failure_detail(group, state, current);
+          if (!rejected_start_detail.empty()) reason += " 起点：" + rejected_start_detail + "。";
+        }
+        if (diagnostics.valid_pairs == 0 && diagnostics.invalid_goals > 0) {
+          const size_t count = std::min(valid_goals.size(), static_cast<size_t>(group.seeds));
+          for (size_t i = 0; i < count; ++i) {
+            const auto detail = configuration_failure_detail(group, state, valid_goals[i]);
+            if (detail.empty()) continue;
+            reason += " 目标候选 " + std::to_string(i + 1) + "：" + detail + "。";
+            break;
+          }
+        }
+        if (!cap_note.empty() || !candidate_note.empty())
+          reason += optimized_rrt_path ? " RRT 路径后续 TrajOpt：" : " RRT 前的直接 TrajOpt：";
+        reject(std::move(reason) + cap_note + candidate_note);
+        if (optimized_rrt_path) {
           RCLCPP_WARN(logger,
                       "【OPT · RRT → TrajOpt】失败 ｜ group=%s ｜ 尝试=%d ｜ RRT路径数=%d "
                       "｜ 最长路径点数=%d ｜ RRT搜索轮数=%d ｜ cost=%.6g ｜ collision_cost=%.6g "
-                      "｜ RRT_ms=%.1f ｜ TrajOpt_ms=%.1f",
+                      "｜ RRT_ms=%.1f ｜ TrajOpt_ms=%.1f%s",
                       group.name.c_str(), attempt + 1, diagnostics.paths_found,
                       diagnostics.max_path_points, diagnostics.iterations, group.cost.host(1).front(),
-                      group.collision.host(1).front(), rrt_ms, std::max(0., total - rrt_ms));
+                      group.collision.host(1).front(), rrt_ms, std::max(0., total - rrt_ms),
+                      candidate_note.c_str());
         }
         if (!pose && skip_direct && diagnostics.paths_found > 0 &&
             diagnostics.max_path_points == 2 && diagnostics.iterations == 0) {
@@ -261,7 +335,7 @@ PlanResult NativePlanner::solve(Group &group, const JointMap &state,
           break;
         }
       } else {
-        reject("直接优化未能生成可执行轨迹，求解器未提供失败原因。" + cap_note);
+        reject("直接优化未生成可执行轨迹，success=0" + cap_note + candidate_note);
       }
       RCLCPP_DEBUG(logger, "【OPT 规划】第 %d 次求解共耗时 %.1f 毫秒，其中 RRT 用时 %.1f 毫秒。",
                    attempt + 1, total, rrt_ms);
@@ -280,9 +354,9 @@ PlanResult NativePlanner::solve(Group &group, const JointMap &state,
     if (validation != CandidateValidation::DenseGpu) {
       const auto check_started = Clock::now();
       const auto limits = dynamic_limits(group.name);
-      if (trajectory_needs_retiming(candidate, group.names, limits))
-        candidate = blend_trajectories({std::move(candidate)}, group.names, limits, {false}).trajectory;
       try {
+        if (trajectory_needs_retiming(candidate, group.names, limits))
+          candidate = blend_trajectories({std::move(candidate)}, group.names, limits, {false}).trajectory;
         validate(group.name, state, candidate, true, std::nullopt, mesh_along_path);
       } catch (const TrajectoryCandidateRejected &error) {
         result.timing.check_ms += elapsed_ms(check_started);
@@ -339,7 +413,7 @@ PlanResult NativePlanner::solve(Group &group, const JointMap &state,
   }
   result.message = "轨迹规划共尝试 " + std::to_string(result.timing.attempts) + " 次。"
                    "最后一次尝试的结果是" + last_failure;
-  if (prm_goal.empty() ||
+  if ((upright_preference_active && upright_direct_solves < 2) || prm_goal.empty() ||
       (settings.graph != "prm" && total_rrt_calls == 0))
     return result;
 
@@ -405,14 +479,18 @@ PlanResult NativePlanner::plan_joint(const std::string &name, const JointMap &st
   for (const auto &side : {"left_arm", "right_arm"})
     if (name == "both_arms" || name == side)
       target_poses[robot_.profile.tools.at(side)] = robot_.tool(final, side);
-  fill_targets(group, state, target_poses);
-  return solve(group, state, {goal}, attempts, false, true, false,
-               mesh_along_path ? CandidateValidation::MeshAlongPath : CandidateValidation::DenseGpu);
+  const bool upright_preference_active =
+      fill_targets(group, state, target_poses, /*prefer_tool_upright=*/true);
+  auto validation = settings.vertical ? CandidateValidation::MeshEndpoints
+                                      : CandidateValidation::DenseGpu;
+  if (mesh_along_path) validation = CandidateValidation::MeshAlongPath;
+  return solve(group, state, {goal}, attempts, false, true, false, validation, upright_preference_active);
 }
 // 位姿先逆解出关节目标，再做轨迹优化。
 PlanResult NativePlanner::plan_pose(const std::string &name, const JointMap &state,
                                     const std::map<std::string, Transform> &targets, int attempts,
-                                    bool rrt_on_first_attempt, bool validate_for_dispatch) {
+                                    bool rrt_on_first_attempt, bool validate_for_dispatch,
+                                    bool prefer_tool_upright) {
   for (const auto &[tool, target] : targets) {
     const Eigen::Quaterniond q(target.linear());
     const auto &p = target.translation();
@@ -423,10 +501,11 @@ PlanResult NativePlanner::plan_pose(const std::string &name, const JointMap &sta
   }
   synchronize(name, state);
   auto &group = get(name);
-  fill_targets(group, state, targets);
-  return solve(group, state, {}, attempts, true, true, rrt_on_first_attempt,
-               validate_for_dispatch ? CandidateValidation::MeshEndpoints
-                                     : CandidateValidation::DenseGpu);
+  const bool upright_preference_active = fill_targets(group, state, targets, prefer_tool_upright);
+  const auto validation = (validate_for_dispatch || (prefer_tool_upright && settings.vertical))
+                              ? CandidateValidation::MeshEndpoints : CandidateValidation::DenseGpu;
+  return solve(group, state, {}, attempts, true, true, rrt_on_first_attempt, validation,
+               upright_preference_active);
 }
 // 多个位姿路点一次求解，供逐段拼接失败时回退。
 PlanResult NativePlanner::plan_pose_waypoints(
@@ -550,7 +629,7 @@ PlanResult NativePlanner::plan_pose_waypoints(
 }
 // 一批关节点的 GPU 碰撞检查，有一个失败就返回假。
 bool NativePlanner::gpu_valid(Group &group, const std::vector<std::vector<float>> &samples,
-                              size_t *first_violation) {
+                              size_t *first_violation, bool environment) {
   if (samples.empty()) return false;
   if (samples.size() > static_cast<size_t>(group.capacity))
     throw std::runtime_error("validation sample capacity exceeded");
@@ -559,9 +638,13 @@ bool NativePlanner::gpu_valid(Group &group, const std::vector<std::vector<float>
   for (const auto &sample : samples)
     positions.insert(positions.end(), sample.begin(), sample.end());
   group.validate_position.upload(positions);
-  group.planner->validate_configurations(group.validate_position.get(),
-                                         static_cast<int>(samples.size()),
-                                         group.configuration_feasible.get());
+  const auto count = static_cast<int>(samples.size());
+  if (environment)
+    group.planner->validate_configurations(group.validate_position.get(), count,
+                                           group.configuration_feasible.get());
+  else
+    group.planner->validate_configurations_self_only(group.validate_position.get(), count,
+                                                     group.configuration_feasible.get());
   const auto violations = group.configuration_feasible.host(samples.size());
   const auto first = std::find_if(violations.begin(), violations.end(), [](uint8_t v) { return v != 0; });
   if (first == violations.end()) return true;
@@ -572,7 +655,7 @@ bool NativePlanner::gpu_valid(Group &group, const std::vector<std::vector<float>
 void NativePlanner::validate(const std::string &name, const JointMap &state,
                              const Trajectory &trajectory, bool collision,
                              std::optional<double> velocity_scale, bool mesh_along_path,
-                             const Payloads &grasp_targets) {
+                             const Payloads &grasp_targets, bool environment) {
   synchronize(name, state);
   auto &group = get(name);
   const auto &arm = robot_.profile.groups.at(name);
@@ -591,14 +674,36 @@ void NativePlanner::validate(const std::string &name, const JointMap &state,
         gripper_columns.emplace_back(joint, found - trajectory.joint_names.begin());
     }
   std::vector<std::vector<float>> samples;
+  std::vector<std::string> fcl_joints;
+  std::vector<size_t> fcl_columns;
+  if (collision) {
+    fcl_joints.reserve(group.names.size() + gripper_columns.size());
+    fcl_columns.reserve(columns.size() + gripper_columns.size());
+    for (size_t j = 0; j < columns.size(); ++j) {
+      fcl_joints.push_back(group.names[j]);
+      fcl_columns.push_back(columns[j]);
+    }
+    for (const auto &[joint, column] : gripper_columns) {
+      fcl_joints.push_back(joint);
+      fcl_columns.push_back(column);
+    }
+  }
   const double end = seconds(trajectory.points.back().time_from_start);
   const int count = std::max(2, static_cast<int>(std::ceil(end / .005)) + 1);
   TrajectorySampler sampler(trajectory);
-  JointMap mesh_state = state;
+  std::vector<double> fcl_times;
+  std::vector<double> fcl_positions;
+  if (collision) {
+    const size_t expected = mesh_along_path ? static_cast<size_t>(count) : 2u;
+    fcl_times.reserve(expected);
+    fcl_positions.reserve(expected * fcl_columns.size());
+  }
+  const size_t fcl_stride = fcl_columns.size();
   for (int i = 0; i < count; ++i) {
     const double sample_time = end * i / (count - 1);
     const auto &value = sampler.sample(sample_time);
     std::vector<float> row;
+    row.reserve(columns.size());
     for (size_t j = 0; j < columns.size(); ++j) {
       const auto position = value.position[columns[j]];
       const float lower = group.lower[j];
@@ -612,17 +717,25 @@ void NativePlanner::validate(const std::string &name, const JointMap &state,
       row.push_back(position);
     }
     if (collision && (mesh_along_path || i == 0 || i == count - 1)) {
-      for (size_t j = 0; j < columns.size(); ++j)
-        mesh_state[group.names[j]] = value.position[columns[j]];
-      for (const auto &[joint, column] : gripper_columns) mesh_state[joint] = value.position[column];
-      if (const auto hit = robot_.check(mesh_state, name, true, false, payloads_, grasp_targets))
-        throw TrajectoryCandidateRejected("FCL trajectory collision | time=" +
-                                          std::to_string(sample_time) + " s | " + hit->message());
+      bool changed = fcl_times.empty() || i == 0 || i == count - 1;
+      if (!changed) {
+        const size_t prev_offset = fcl_positions.size() - fcl_stride;
+        for (size_t j = 0; j < fcl_stride; ++j) {
+          if (std::abs(value.position[fcl_columns[j]] - fcl_positions[prev_offset + j]) > 1e-6) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) {
+        fcl_times.push_back(sample_time);
+        for (size_t col : fcl_columns) fcl_positions.push_back(value.position[col]);
+      }
     }
     samples.push_back(std::move(row));
     if (samples.size() == static_cast<size_t>(group.capacity) || i == count - 1) {
       size_t first = 0;
-      if (collision && !gpu_valid(group, samples, &first)) {
+      if (collision && !gpu_valid(group, samples, &first, environment)) {
         const auto batch_start = i + 1 - samples.size();
         std::ostringstream detail;
         detail << std::fixed << std::setprecision(6)
@@ -650,7 +763,7 @@ void NativePlanner::validate(const std::string &name, const JointMap &state,
           const auto &planned = sampler.sample(failed_time);
           for (const auto &[joint, column] : gripper_columns)
             failed_state[joint] = planned.position[column];
-          const auto hit = robot_.check(failed_state, name, true, false, payloads_, grasp_targets);
+          const auto hit = robot_.check(failed_state, name, environment, false, payloads_, grasp_targets);
           detail << " | FCL_same_state=" << (hit ? hit->message() : "clear");
           auto right_knot = std::upper_bound(
               trajectory.points.begin(), trajectory.points.end(), failed_time,
@@ -666,8 +779,8 @@ void NativePlanner::validate(const std::string &name, const JointMap &state,
               row.push_back(static_cast<float>(trajectory.points[k].positions[columns[j]]));
             return row;
           };
-          const bool lo_ok = gpu_valid(group, {knot_row(lo_knot)});
-          const bool hi_ok = gpu_valid(group, {knot_row(hi_knot)});
+          const bool lo_ok = gpu_valid(group, {knot_row(lo_knot)}, nullptr, environment);
+          const bool hi_ok = gpu_valid(group, {knot_row(hi_knot)}, nullptr, environment);
           detail << " | bracket_knots=[" << lo_knot << ':' << (lo_ok ? "ok" : "FAIL")
                  << ", " << hi_knot << ':' << (hi_ok ? "ok" : "FAIL") << ']';
           for (const auto &[joint, column] : gripper_columns)
@@ -689,6 +802,13 @@ void NativePlanner::validate(const std::string &name, const JointMap &state,
       }
       samples.clear();
     }
+  }
+  if (collision && !fcl_times.empty()) {
+    if (const auto hit = robot_.check_batch(state, fcl_joints, fcl_positions, name, environment,
+                                            false, payloads_, grasp_targets))
+      throw TrajectoryCandidateRejected(
+          "FCL trajectory collision | time=" + std::to_string(fcl_times[hit->sample_index]) +
+          " s | " + hit->collision.message());
   }
 }
 // 重复一次小位移规划。第一次捕获 CUDA graph，之后只是重放。
@@ -752,6 +872,47 @@ std::vector<uint8_t> NativePlanner::configuration_violations(
   return violations;
 }
 
+std::string NativePlanner::configuration_failure_detail(Group &group, const JointMap &state,
+                                                         const std::vector<float> &position) {
+  group.validate_position.upload(position);
+  const auto report = group.planner->diagnose_rrt_state(group.validate_position.get());
+  if (report.feasible) return {};
+  std::ostringstream detail;
+  auto separator = [&] {
+    if (detail.tellp() > 0) detail << " ｜ ";
+  };
+  for (const auto &violation : report.joint_violations) {
+    separator();
+    const bool position_limit = violation.kind == curobo::robot::RrtJointViolationKind::POSITION;
+    detail << "GPU " << (position_limit ? "关节位置" : "关节力矩") << ' '
+           << group.names.at(violation.joint_index)
+           << (std::isfinite(violation.value) ? " 越界" : " 非有限值")
+           << "，数值=" << violation.value << "，允许=[" << violation.lower
+           << ", " << violation.upper << ']' << (position_limit ? " rad" : " N·m");
+  }
+  const auto collision = [&](const char *kind, float cost) {
+    if (cost <= 0. && std::isfinite(cost)) return;
+    separator();
+    detail << "GPU " << kind << (std::isfinite(cost) ? "，代价=" : "代价非有限，值=") << cost;
+  };
+  collision("环境碰撞", report.world_collision_cost);
+  collision("自碰撞", report.self_collision_cost);
+  const bool environment_hit = report.world_collision_cost > 0.;
+  if ((environment_hit || report.self_collision_cost > 0.) &&
+      std::all_of(position.begin(), position.end(), [](float value) { return std::isfinite(value); })) {
+    JointMap full = state;
+    for (size_t j = 0; j < position.size(); ++j) full[group.names[j]] = position[j];
+    const auto hit = robot_.check(full, group.name, environment_hit, false, payloads_);
+    separator();
+    detail << "FCL 同姿态：" << (hit ? hit->message() : "几何检查通过");
+  }
+  if (detail.tellp() == 0)
+    detail << "GPU 状态分类拒绝，关节违规数=" << report.joint_violations.size()
+           << "，环境代价=" << report.world_collision_cost << "，自碰撞代价="
+           << report.self_collision_cost;
+  return detail.str();
+}
+
 // 优化失败后的 PRM 关节路径。RRT 走求解器内部，不进这个函数。
 PlanResult NativePlanner::plan_prm(Group &group, const JointMap &state,
                                    const std::vector<float> &goal, bool mesh_along_path) {
@@ -759,27 +920,13 @@ PlanResult NativePlanner::plan_prm(Group &group, const JointMap &state,
   const auto roadmap_started = Clock::now();
   const auto start = positions(group, state);
   PlanResult result;
-  const auto endpoint_failure = [&](const std::vector<float> &position) -> std::string {
-    // Explain a GPU rejection using the exported bounds.
-    const float tolerance = group.planner->config().trajectory_optimization.constraint_tolerance;
-    for (int j = 0; j < group.dof; ++j) {
-      const float value = position[j];
-      const auto &joint = group.names[j];
-      if (!std::isfinite(value)) return "关节 " + joint + " 角度无效";
-      if (value < group.lower[j] - tolerance || value > group.upper[j] + tolerance) {
-        return "关节 " + joint + " 超限，实际角度 " + std::to_string(value) +
-               " 弧度，允许范围为 " + std::to_string(group.lower[j]) + " 至 " +
-               std::to_string(group.upper[j]) + " 弧度";
-      }
-    }
-    return "关节角都在允许范围内，但 GPU 检查失败。可能发生了碰撞，也可能是数值异常";
-  };
   const auto endpoints = configuration_violations(group, {start, goal});
   for (size_t i = 0; i < endpoints.size(); ++i)
     if (endpoints[i]) {
       const auto *label = i == 0 ? "起点" : "目标";
-      result.message = std::string("PRM ") + label + "检查失败。" +
-                       endpoint_failure(i == 0 ? start : goal) + "。";
+      const auto detail = configuration_failure_detail(group, state, i == 0 ? start : goal);
+      result.message = std::string("PRM ") + label + "检查失败：" +
+                       (detail.empty() ? "GPU 首次分类拒绝，诊断复查通过" : detail);
       result.timing.graph_ms = elapsed_ms(roadmap_started);
       return result;
     }

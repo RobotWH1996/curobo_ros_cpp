@@ -70,7 +70,7 @@ struct BlendedTrajectory {
 BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
                                      const std::vector<std::string> &arm_joints,
                                      const DynamicLimits &limits, const std::vector<bool> &contact);
-// 使用重定时的采样规则，判断一段轨迹是否需要调整时间。
+// 检查每个插值区间的动态极值，判断是否需要调整时间。
 bool trajectory_needs_retiming(const Trajectory &trajectory,
                                const std::vector<std::string> &arm_joints,
                                const DynamicLimits &limits);

@@ -170,7 +170,8 @@ class NativePlanner {
   // 未指定的工具用求解器当前 FK 补齐。attempts 是总尝试上限。
   PlanResult plan_pose(const std::string &group, const JointMap &state,
                        const std::map<std::string, Transform> &targets, int attempts = 3,
-                       bool rrt_on_first_attempt = false, bool validate_for_dispatch = false);
+                       bool rrt_on_first_attempt = false, bool validate_for_dispatch = false,
+                       bool prefer_tool_upright = false);
   // 按顺序将多个笛卡尔路点交给一次规划，每个路点按工具帧指定基座系位姿。
   PlanResult plan_pose_waypoints(const std::string &group, const JointMap &state,
                                  const std::vector<std::map<std::string, Transform>> &targets);
@@ -181,14 +182,16 @@ class NativePlanner {
                                 const std::map<std::string, Transform> &targets,
                                 bool collision = true, bool prefer_nearby = false,
                                 std::vector<std::vector<double>> *all_candidates = nullptr);
-  struct PickApproach {
-    PlanResult prepick, descent;
-    double prepick_ms = 0., descent_ms = 0.;
+  struct ContactApproach {
+    PlanResult approach, descent;
+    double approach_ms = 0., descent_ms = 0.;
   };
-  // 先验收从实际预抓取终点到抓取位的连续下降，必要时选择另一套关节构型。
-  PickApproach plan_pick_approach(const std::string &group, const JointMap &state,
-                                  const Transform &prepick, const Transform &grasp,
-                                  const std::function<void()> &check);
+  // 按预接触构型验收整段直线下探，不能下探时尝试其它逆解。
+  ContactApproach plan_contact_approach(const std::string &group, const JointMap &state,
+                                       const std::map<std::string, Transform> &precontact,
+                                       const std::map<std::string, Transform> &contact,
+                                       const Payloads &grasp_targets, const std::function<void()> &check,
+                                       bool rrt_on_first_attempt = false);
   // 按基座系 start 和 end 生成接触段。沿直线与姿态插值求 IK，再重定时。
   // 验收位置限位、关节连续性、动态限位及末端路径偏差，接触段跳过碰撞检查。
   PlanResult interpolate(const std::string &group, const JointMap &state, const Transform &start,
@@ -198,10 +201,11 @@ class NativePlanner {
                              const Transform &start, const Eigen::Vector2d &center,
                              double sweep);
   // 采样检查限位和 GPU 碰撞。FCL 默认检查端点，mesh_along_path 检查所有采样。
-  // 接触段传 false 时跳过碰撞，任一启用的检查失败即抛异常。
+  // collision=false 跳过碰撞，environment=false 仅跳过环境，保留自碰撞和工件检查。
   void validate(const std::string &group, const JointMap &state, const Trajectory &trajectory,
                 bool collision = true, std::optional<double> velocity_scale = std::nullopt,
-                bool mesh_along_path = false, const Payloads &grasp_targets = {});
+                bool mesh_along_path = false, const Payloads &grasp_targets = {},
+                bool environment = true);
   // 返回组内关节的执行限位。速度、加速度和 jerk 分别乘速度比例的一、二、三次方。
   DynamicLimits dynamic_limits(const std::string &group,
                                std::optional<double> velocity_scale = std::nullopt);
@@ -247,15 +251,16 @@ class NativePlanner {
   // 按该组活动关节顺序提取位置。关节缺失或数值非有限时抛异常。
   std::vector<float> positions(const Group &group, const JointMap &state) const;
   // 上传工具位置和姿态，用 GPU FK 补齐未指定的工具，并更新工具竖直偏好。
-  void fill_targets(Group &group, const JointMap &state,
-                    const std::map<std::string, Transform> &targets);
+  bool fill_targets(Group &group, const JointMap &state,
+                    const std::map<std::string, Transform> &targets, bool prefer_tool_upright = false);
   // 对一组候选关节目标做轨迹优化。pose 为真时目标来自笛卡尔逆解。
   // allow_graph 控制是否允许 RRT/PRM 回退，PRM 路径细化时关闭。
   enum class CandidateValidation { DenseGpu, MeshEndpoints, MeshAlongPath };
   PlanResult solve(Group &group, const JointMap &state,
                    const std::vector<std::vector<float>> &goals, int attempts, bool pose,
                    bool allow_graph = true, bool rrt_on_first_attempt = false,
-                   CandidateValidation validation = CandidateValidation::DenseGpu);
+                   CandidateValidation validation = CandidateValidation::DenseGpu,
+                   bool upright_preference_active = false);
   // 失败时读取 IK 候选误差及碰撞代价。各项最小值独立统计。
   std::string ik_failure_detail(const Group &group, size_t candidates,
                                 bool collision_checked) const;
@@ -263,10 +268,12 @@ class NativePlanner {
   Trajectory output(Group &group, bool scaled);
   // 一批关节样本的 GPU 碰撞和限位检查，全部通过才返回真。
   bool gpu_valid(Group &group, const std::vector<std::vector<float>> &samples,
-                 size_t *first_violation = nullptr);
+                 size_t *first_violation = nullptr, bool environment = true);
   // 批量检查 PRM 静止状态，返回与输入顺序相同的违规标志，0 表示通过。
   std::vector<uint8_t> configuration_violations(
       Group &group, const std::vector<std::vector<float>> &samples);
+  std::string configuration_failure_detail(Group &group, const JointMap &state,
+                                           const std::vector<float> &position);
   // 轨迹优化失败时用 PRM 找一条关节路径，再交给优化器。
   PlanResult plan_prm(Group &group, const JointMap &state, const std::vector<float> &target,
                       bool mesh_along_path);

@@ -7,11 +7,6 @@
 #include <rclcpp/rclcpp.hpp>
 
 namespace curobo_ros_cpp {
-namespace {
-struct ContactPathFailure : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
-}  // namespace
 // 每种批次数跑一次接触逆解，把对应的图先捕获好。
 void NativePlanner::warmup_interpolation(const std::string &name, const std::vector<int> &samples) {
   auto &group = get(name);
@@ -94,17 +89,18 @@ PlanResult NativePlanner::interpolate_both(const JointMap &state,
   return interpolate_path("both_arms", state, paths);
 }
 
-NativePlanner::PickApproach NativePlanner::plan_pick_approach(
-    const std::string &name, const JointMap &state, const Transform &prepick, const Transform &grasp,
-    const std::function<void()> &check) {
-  const auto tool = robot_.profile.tools.at(name);
+NativePlanner::ContactApproach NativePlanner::plan_contact_approach(
+    const std::string &name, const JointMap &state,
+    const std::map<std::string, Transform> &precontact,
+    const std::map<std::string, Transform> &contact, const Payloads &grasp_targets,
+    const std::function<void()> &check, bool rrt_on_first_attempt) {
   const auto &joints = robot_.profile.groups.at(name);
-  const std::map<std::string, Transform> targets{{tool, prepick}};
-  PickApproach result;
-  const auto prepick_started = Clock::now();
-  result.prepick = plan_pose(name, state, targets, 3, /*rrt_on_first_attempt=*/true);
-  result.prepick_ms = elapsed_ms(prepick_started);
-  if (!result.prepick.success) return result;
+  ContactApproach result;
+  const auto approach_started = Clock::now();
+  result.approach = plan_pose(name, state, precontact, 3, rrt_on_first_attempt,
+                              /*validate_for_dispatch=*/false, /*prefer_tool_upright=*/true);
+  result.approach_ms = elapsed_ms(approach_started);
+  if (!result.approach.success) return result;
 
   auto descend_from = [&](const std::vector<double> &candidate) {
     check();
@@ -113,29 +109,41 @@ NativePlanner::PickApproach NativePlanner::plan_pick_approach(
     const auto started = Clock::now();
     PlanResult descent;
     try {
-      descent = interpolate(name, at, robot_.tool(at, name), grasp);
+      descent = name == "both_arms" ? interpolate_both(at, contact)
+                                    : interpolate(name, at, robot_.tool(at, name), contact.begin()->second);
+      if (descent.success) {
+        // 先按五次多项式峰值重定时，避免有限差分与样条插值 2~4% 误差触发不必要的下探构型回退。
+        retime_dynamics(descent.trajectory, joints, dynamic_limits(name));
+        validate(name, at, descent.trajectory, true, std::nullopt, /*mesh_along_path=*/true,
+                 grasp_targets, /*environment=*/false);
+      }
     } catch (const ContactPathFailure &error) {
+      descent.success = false;
+      descent.message = error.what();
+    } catch (const TrajectoryCandidateRejected &error) {
+      descent.success = false;
       descent.message = error.what();
     }
     result.descent_ms = elapsed_ms(started);
     return descent;
   };
 
-  const auto &original = result.prepick.trajectory.points.back().positions;
+  const auto &original = result.approach.trajectory.points.back().positions;
   result.descent = descend_from(original);
   if (result.descent.success) return result;
   const double original_descent_ms = result.descent_ms;
   const auto logger = rclcpp::get_logger("curobo_motion_planning_node");
-  RCLCPP_WARN(logger, "【抓取 · 构型选择】group=%s ｜ 原预抓取构型无法连续下降 ｜ %s",
+  RCLCPP_WARN(logger, "【下探 · 构型选择】group=%s ｜ 原构型下探失败 ｜ %s",
               name.c_str(), result.descent.message.c_str());
 
   const auto search_started = Clock::now();
   std::vector<std::vector<double>> candidates;
-  inverse_kinematics(name, state, targets, /*collision=*/true, /*prefer_nearby=*/true, &candidates);
+  const auto ik = inverse_kinematics(name, state, precontact, /*collision=*/true,
+                                     /*prefer_nearby=*/true, &candidates);
   std::vector<std::vector<double>> tried{original};
   size_t checked = 0;
   size_t connected = 0;
-  std::string last_approach_failure;
+  std::string last_alternative_failure = ik.success ? "" : ik.message;
   for (const auto &candidate : candidates) {
     const bool duplicate = std::any_of(tried.begin(), tried.end(), [&](const auto &previous) {
       for (size_t i = 0; i < candidate.size(); ++i)
@@ -146,32 +154,39 @@ NativePlanner::PickApproach NativePlanner::plan_pick_approach(
     tried.push_back(candidate);
     ++checked;
     auto descent = descend_from(candidate);
-    if (!descent.success) continue;
+    if (!descent.success) {
+      last_alternative_failure = descent.message;
+      continue;
+    }
     ++connected;
     check();
     auto approach = plan_joint(name, state, candidate);
     if (!approach.success) {
-      last_approach_failure = approach.message;
+      last_alternative_failure = approach.message;
       continue;
     }
     // Use the cached descent only when joint planning reaches its exact start.
     const auto &endpoint = approach.trajectory.points.back().positions;
     if (endpoint != candidate) {
       descent = descend_from(endpoint);
-      if (!descent.success) continue;
+      if (!descent.success) {
+        last_alternative_failure = descent.message;
+        continue;
+      }
     }
-    result.prepick_ms += elapsed_ms(search_started) - result.descent_ms;
-    result.prepick = std::move(approach);
+    result.approach_ms += elapsed_ms(search_started) - result.descent_ms;
+    result.approach = std::move(approach);
     result.descent = std::move(descent);
-    RCLCPP_INFO(logger, "【抓取 · 构型选择】group=%s ｜ 已选择可连续下降的预抓取构型 ｜ 已检查 %zu 个",
+    RCLCPP_INFO(logger, "【下探 · 构型选择】group=%s ｜ 已换用通过下探验收的构型 ｜ 已检查 %zu 组",
                 name.c_str(), checked);
     return result;
   }
-  result.prepick_ms += elapsed_ms(search_started);
+  result.approach_ms += elapsed_ms(search_started);
   result.descent_ms = original_descent_ms;
-  result.descent.message += " | 备选预抓取构型检查=" + std::to_string(checked) +
-                            " | 通过连续下降=" + std::to_string(connected);
-  if (!last_approach_failure.empty()) result.descent.message += " | 接近规划：" + last_approach_failure;
+  result.descent.message += " | 检查备选逆解=" + std::to_string(checked) +
+                            " | 通过下探验收=" + std::to_string(connected);
+  if (!last_alternative_failure.empty())
+    result.descent.message += " | 最后一个备选结果：" + last_alternative_failure;
   return result;
 }
 

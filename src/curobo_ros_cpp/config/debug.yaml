@@ -41,7 +41,7 @@ curobo_motion_planning_node:
     # 统一从 joint_states_topic 读取本体和夹爪初始状态；不创建夹爪专用命令/反馈话题。
     pick_place_timeout: 180.0           # Action.timeout=0 时的整任务超时，含执行等待 (s)
     gripper_wait_time: 1.0             # 闭合/释放完成后的额外稳定等待，秒；0 不额外等待
-    keep_tool_z_vertical: true         # true：路点之间尽量让工具 Z 轴竖直。false：不加这个偏好
+    keep_tool_z_vertical: true         # 工具 Z 轴竖直的轨迹优化偏好
     pick_place_joint_state_max_age: 1.0 # 抓放开始时，关节反馈超过这么久就失败，秒
     pick_place_cloud_max_age: 2.0       # 点云接收与采集年龄上限（秒），适用于关节、位姿、IK、抓放和 MPC
     joint_plan_cloud_wait_ms: 5000      # 关节规划没有合格点云时的最长等待（毫秒）

@@ -45,8 +45,8 @@ Eigen::MatrixXd NativePlanner::jacobian(const std::string &name, const JointMap 
   return result;
 }
 // 把工具目标位置和四元数写进逆解缓冲。没给目标的工具用本求解器的正运动学，避免和 URDF 差一截。
-void NativePlanner::fill_targets(Group &group, const JointMap &state,
-                                 const std::map<std::string, Transform> &targets) {
+bool NativePlanner::fill_targets(Group &group, const JointMap &state,
+                                 const std::map<std::string, Transform> &targets, bool prefer_tool_upright) {
   for (const auto &target : targets)
     if (std::find(group.tool_names.begin(), group.tool_names.end(), target.first) ==
         group.tool_names.end())
@@ -82,14 +82,20 @@ void NativePlanner::fill_targets(Group &group, const JointMap &state,
                               Eigen::Quaterniond(found->second.linear())
                                       .angularDistance(Eigen::Quaterniond(current[i].linear())) >
                                   settings.orientation_tolerance);
-    if (settings.vertical && moving_tool) {
-      weights[i] = 10000.F;
+    const bool held_tool = moving_tool &&
+        std::any_of(payloads_.begin(), payloads_.end(), [&](const Payload &payload) {
+          return robot_.profile.tools.at(payload.group) == name;
+        });
+    const bool prefer_tool = prefer_tool_upright && found != targets.end();
+    if (settings.vertical && (prefer_tool || held_tool)) {
+      weights[i] = prefer_tool ? 30000.F : 10000.F;
       signs[i] = value.linear()(2, 2) >= 0 ? 1.F : -1.F;
     }
   }
   group.ik_goals.upload(p);
   group.ik_quaternions.upload(q);
   group.planner->set_tool_upright(weights, signs);
+  return std::any_of(weights.begin(), weights.end(), [](float weight) { return weight > 0.F; });
 }
 
 std::string NativePlanner::ik_failure_detail(const Group &group, size_t candidates,

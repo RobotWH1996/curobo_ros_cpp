@@ -32,14 +32,17 @@ check_cxx_source_compiles([=[
   using curobo::robot::MpcController;
   auto volatile optimized = &MotionPlanner::plan_optimized;
   auto volatile classify = &MotionPlanner::classify_configurations;
+  auto volatile rrt_diagnostics = &MotionPlanner::diagnose_rrt_state;
+  auto volatile self_only = &MotionPlanner::validate_configurations_self_only;
   auto volatile timing = &MotionPlanner::last_trajopt_graph_timing;
   auto volatile cap_diag = &MotionPlanner::last_timeopt_capacity_diagnostics;
+  auto volatile candidate_diag = &MotionPlanner::last_timeopt_candidate_diagnostics;
   auto volatile joint_goal = &MpcController::update_joint_goal;
-  int main() { return !optimized || !classify || !timing || !cap_diag || !joint_goal; }
+  int main() { return !optimized || !classify || !rrt_diagnostics || !self_only || !timing || !cap_diag || !candidate_diag || !joint_goal; }
 ]=] CUROBO_RUNTIME_API_MATCHES)
 cmake_pop_check_state()
 if(NOT CUROBO_RUNTIME_API_MATCHES)
-  message(FATAL_ERROR "The cuRobo fast headers and runtime must provide plan_optimized, configuration classification, TrajOpt diagnostics, and MPC joint-goal APIs. Rebuild the matching fast source with scripts/build.sh (see README.md).")
+  message(FATAL_ERROR "The cuRobo fast headers and runtime must provide plan_optimized, RRT state diagnostics, configuration classification, self-only validation, TrajOpt diagnostics, and MPC joint-goal APIs. Rebuild the matching fast source with scripts/build.sh (see README.md).")
 endif()
 add_library(curobo_planning
   src/robot_model.cpp
@@ -63,7 +66,7 @@ install(FILES "${CUROBO_NATIVE_BUILD}/libcurobo_robot_runtime.so" "${WARP_LIBRAR
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../artifacts DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/export_artifacts.py scripts/export_geometry.py scripts/export_scene.py DESTINATION lib/${PROJECT_NAME})
-add_library(curobo_ros_node src/node.cpp src/manipulation.cpp src/mpc_follow.cpp src/mpc_detour.cpp src/executor.cpp)
+add_library(curobo_ros_node src/node.cpp src/held_state.cpp src/manipulation.cpp src/mpc_follow.cpp src/mpc_detour.cpp src/executor.cpp)
 ament_target_dependencies(curobo_ros_node ament_index_cpp rclcpp rclcpp_action control_msgs controller_manager_msgs moveit_msgs visualization_msgs tf2_ros tf2_eigen std_srvs)
 target_link_libraries(curobo_ros_node curobo_planning)
 add_executable(curobo_motion_planning_node src/main.cpp)
@@ -81,6 +84,8 @@ if(BUILD_TARGETED_VALIDATION)
  target_link_libraries(validate_mpc_detour Eigen3::Eigen)
  add_executable(validate_world tests/validate_world.cpp)
  target_link_libraries(validate_world curobo_planning)
+ add_executable(validate_trajectory tests/validate_trajectory.cpp)
+ target_link_libraries(validate_trajectory curobo_planning)
  add_executable(validate_executor tests/validate_executor.cpp)
  ament_target_dependencies(validate_executor ament_index_cpp rclcpp rclcpp_action control_msgs controller_manager_msgs)
  target_link_libraries(validate_executor curobo_ros_node)
@@ -90,6 +95,7 @@ if(BUILD_TARGETED_VALIDATION)
  add_test(NAME curobo_joint_history COMMAND validate_joint_history)
  add_test(NAME curobo_mpc_detour COMMAND validate_mpc_detour)
  add_test(NAME curobo_world COMMAND validate_world)
+ add_test(NAME curobo_trajectory COMMAND validate_trajectory)
  set_tests_properties(curobo_world PROPERTIES ENVIRONMENT "CUROBO_WARP_LIBRARY=${WARP_LIBRARY}")
  add_test(NAME curobo_executor COMMAND validate_executor)
  set_tests_properties(curobo_executor PROPERTIES

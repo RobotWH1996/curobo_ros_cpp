@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -96,6 +97,31 @@ int main() {
     planner.set_world({same_mesh.front(), Point(.26f, .25f, .25f)}, .25, "mesh", center, dimensions);
     if (planner.world_generation() != mesh_generation + 1)
       throw std::runtime_error("moving mesh origin did not rebuild the scene");
+
+    const auto pair_urdf = fixture.write("pair.urdf",
+        "<robot name='pair'><link name='base'/><link name='left'/><link name='right'/>"
+        "<joint name='slide' type='prismatic'><parent link='base'/><child link='left'/>"
+        "<axis xyz='1 0 0'/><limit lower='-2' upper='2' effort='1' velocity='1'/>"
+        "</joint><joint name='fixed' type='fixed'><parent link='base'/><child link='right'/>"
+        "</joint></robot>");
+    const auto pair_profile = fixture.write("pair.yml",
+        "robot_id: pair\nleft_joints: [slide]\nright_joints: []\n"
+        "ee_links: {left_arm: left, right_arm: right}\n"
+        "gripper_joints: {}\ngripper_controllers: {}\ncamera_optical_frame: base\n"
+        "camera_parent_frame: base\nfcl_self_collision: policy.yml\npayload_link: unused\n"
+        "jaw_links: []\ngripper_base_link: unused\n");
+    RobotModel pair(pair_urdf, robot, pair_profile, fixture.directory(), fixture.directory());
+    const Payloads boxes{{"left_arm", Eigen::Vector3d::Constant(.1)},
+                         {"right_arm", Eigen::Vector3d::Constant(.1)}};
+    std::vector<double> samples(64, .5);
+    if (pair.check_batch({}, {"slide"}, samples, "both_arms", false, false, boxes))
+      throw std::runtime_error("batch FCL rejected separated payloads");
+    std::fill(samples.begin() + 17, samples.end(), .05);
+    const auto sequential = pair.check({{"slide", .05}}, "both_arms", false, false, boxes);
+    const auto parallel = pair.check_batch({}, {"slide"}, samples, "both_arms", false, false, boxes);
+    if (!sequential || !parallel || parallel->sample_index != 17 ||
+        sequential->message() != parallel->collision.message())
+      throw std::runtime_error("parallel FCL differed from serial payload validation");
     std::cout << "World rebuild failure, recovery and occupancy reuse validation passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

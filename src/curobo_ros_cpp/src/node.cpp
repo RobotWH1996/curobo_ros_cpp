@@ -4,12 +4,14 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <algorithm>
 #include <std_srvs/srv/set_bool.hpp>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <type_traits>
 #include <utility>
+#include "curobo_ros_cpp/held_state.hpp"
 namespace curobo_ros_cpp {
 namespace {
 // 单路点的原轨迹能通过重定时预检就直接使用，否则仍走常规重定时。
@@ -368,8 +370,26 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
     step_group.clear();
     RCLCPP_INFO(get_logger(), "【初始化 · 模型预测】完成 ｜ 耗时 %.1f 毫秒", elapsed_ms(stage));
   }
-  step = "服务";
+  step = "持物恢复";
   step_group.clear();
+  const auto state_file = parameter<std::string>("held_state_file", "");
+  held_state_file_ = state_file;
+  if (state_file.rfind("~/", 0) == 0) {
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) throw std::invalid_argument("held_state_file requires HOME to expand ~/");
+    held_state_file_ = std::filesystem::path(home) / state_file.substr(2);
+  }
+  if (!held_state_file_.empty()) {
+    held_payloads_ = load_held_state(held_state_file_, robot->profile);
+    if (!held_payloads_.empty()) {
+      planner->set_payloads(held_payloads_);
+      std::lock_guard<std::mutex> guard(input_mutex_);
+      payload_change_stamp_ = observe_input_clock();
+    }
+    RCLCPP_INFO(get_logger(), "【持物恢复】%s ｜ %s", held_payload_status().c_str(),
+                held_state_file_.c_str());
+  }
+  step = "服务";
   services_.push_back(create_service<interfaces::srv::PlanJointGoal>(
       "plan_joint_goal",
       std::bind(&PlanningNode::plan_joint, this, std::placeholders::_1, std::placeholders::_2),
@@ -393,48 +413,31 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
           response->message = "planner busy";
           return;
         }
-        if (group.empty() && pending_picks_.size() + held_payloads_.size() > 1) {
+        if (group.empty() && held_payloads_.size() > 1) {
           response->message = "use the per-arm held-object services for dual pick";
           return;
         }
         auto matches = [&](const Payload &object) { return group.empty() || object.group == group; };
-        Payloads next = held_payloads_;
+        const bool held = std::any_of(held_payloads_.begin(), held_payloads_.end(), matches);
         if (request->data) {
-          for (const auto &object : pending_picks_) {
-            if (matches(object) && std::none_of(next.begin(), next.end(), [&](const Payload &held) {
-                  return held.group == object.group;
-                }))
-              next.push_back(object);
-          }
-          if (std::none_of(next.begin(), next.end(), matches)) {
-            response->message = "no successful standalone pick to confirm";
+          if (!held) {
+            response->message = "no held object registered for the requested arm";
             return;
           }
-        } else {
+        } else if (held) {
+          Payloads next = held_payloads_;
           next.erase(std::remove_if(next.begin(), next.end(), matches), next.end());
-        }
-        if (next.size() != held_payloads_.size()) {
           try {
             planner->set_payloads(next);
+            record_held_payloads(std::move(next));
           } catch (const std::exception &error) {
             planner->set_payloads(held_payloads_);
             response->message = error.what();
             return;
           }
-          held_payloads_ = std::move(next);
-          {
-            std::lock_guard<std::mutex> guard(input_mutex_);
-            payload_change_stamp_ = observe_input_clock();
-          }
-          cached_aligned_ = false;
         }
-        pending_picks_.erase(std::remove_if(pending_picks_.begin(), pending_picks_.end(), matches),
-                             pending_picks_.end());
         response->success = true;
-        std::vector<std::string> groups;
-        for (const auto &object : held_payloads_) groups.push_back(object.group);
-        response->message = groups.empty() ? "not holding" : "holding " + group_list(groups);
-        RCLCPP_INFO(get_logger(), "【持物确认】%s", response->message.c_str());
+        response->message = held_payload_status();
       },
       rmw_qos_profile_services_default, callbacks_));
   };
@@ -446,6 +449,7 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
       std::chrono::milliseconds(5), [this] { publish_action_completion(); }, action_callbacks_);
   add_action<interfaces::action::Pick>("pick");
   add_action<interfaces::action::DualPick>("dual_pick");
+  add_action<interfaces::action::DualPlace>("dual_place");
   add_action<interfaces::action::Place>("place");
   add_action<interfaces::action::CloseLever>("close_lever");
   add_action<interfaces::action::CloseLever>("open_lever");
@@ -457,7 +461,7 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
               elapsed_ms(startup_time_));
   RCLCPP_INFO(get_logger(),
               "【规划节点 · 接口】服务 plan_pose_goal, plan_joint_goal, compute_ik ｜ "
-              "Action follow_mpc, pick, dual_pick, place, pick_place");
+              "Action follow_mpc, pick, dual_pick, place, dual_place, pick_place");
   RCLCPP_INFO(get_logger(),
               "【规划节点 · 预热】OPT 初始化组 [%s] ｜ MPC 预热组 [%s] ｜ OPT 图搜索 %s",
               group_list(warm).c_str(), group_list(mpc_warm).c_str(), planner->settings.graph.c_str());
@@ -673,6 +677,24 @@ Transform PlanningNode::in_base(const geometry_msgs::msg::PoseStamped &pose) {
                                                    tf2::durationFromSec(1.))) *
          value;
 }
+std::string PlanningNode::held_payload_status() const {
+  std::vector<std::string> groups;
+  for (const auto &object : held_payloads_) groups.push_back(object.group);
+  return groups.empty() ? "not holding" : "holding " + group_list(groups);
+}
+
+void PlanningNode::record_held_payloads(Payloads payloads,
+                                        const std::function<void()> &publish_block) {
+  save_held_state(held_state_file_, robot->profile, payloads, publish_block);
+  held_payloads_ = std::move(payloads);
+  {
+    std::lock_guard<std::mutex> guard(input_mutex_);
+    payload_change_stamp_ = observe_input_clock();
+  }
+  cached_aligned_ = false;
+  RCLCPP_INFO(get_logger(), "【持物确认】%s", held_payload_status().c_str());
+}
+
 int64_t PlanningNode::observe_input_clock() {
   const auto current = now().nanoseconds();
   if (joint_history_.observe_clock(current)) {
@@ -809,7 +831,15 @@ std::optional<PlanningNode::CloudPreparation> PlanningNode::prepare_world_cloud(
                             tf2::durationFromSec(.025)));
   const double tf_ms = elapsed_ms(started);
   JointMap captured_payload_joints;
+  double held_padding = 0.;
+  double held_tool_z_offset = 0.;
   if (!held.empty()) {
+    held_padding = parameter<double>("held_object_filter_padding", 0.);
+    if (!std::isfinite(held_padding) || held_padding < 0.)
+      throw std::invalid_argument("held_object_filter_padding must be finite and nonnegative");
+    held_tool_z_offset = parameter<double>("held_object_filter_tool_z_offset", 0.);
+    if (!std::isfinite(held_tool_z_offset))
+      throw std::invalid_argument("held_object_filter_tool_z_offset must be finite");
     if (!capture) throw std::runtime_error("held-object filtering requires a pointcloud stamp");
     std::string missing;
     std::unique_lock<std::mutex> lock(input_mutex_);
@@ -861,14 +891,18 @@ std::optional<PlanningNode::CloudPreparation> PlanningNode::prepare_world_cloud(
   if (prepared.points.empty() && prepared.removed.empty())
     throw std::runtime_error("pointcloud has no usable points inside planning bounds");
   for (const auto &object : held) {
-    const Transform object_pose =
-        robot->tool(captured_payload_joints, object.group) * object.in_tool;
+    const Transform tool_pose = robot->tool(captured_payload_joints, object.group);
+    Transform filter_pose = tool_pose * object.in_tool;
+    filter_pose.translation() += held_tool_z_offset * tool_pose.linear().col(2);
+    const Eigen::Vector3d filter_size = object.size.array() + 2. * held_padding;
     const auto before = prepared.points.size();
-    prepared.points = exclude_box(prepared.points, object_pose, object.size);
+    prepared.points = exclude_box(prepared.points, filter_pose, filter_size);
     prepared.environment = settings.self_filter_mode == "observe"
-        ? exclude_box(prepared.environment, object_pose, object.size) : prepared.points;
+        ? exclude_box(prepared.environment, filter_pose, filter_size) : prepared.points;
     RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
-        "【持物滤除】%s ｜ 体素 %zu", object.group.c_str(), before - prepared.points.size());
+        "【持物滤除】%s ｜ 工具 Z 偏移 %+.1f 毫米 ｜ 每面外扩 %.1f 毫米 ｜ 体素 %zu",
+        object.group.c_str(), held_tool_z_offset * 1000., held_padding * 1000.,
+        before - prepared.points.size());
   }
   return CloudPreparation{std::move(prepared), started, tf_ms, filter_aligned && capture != 0,
                           settings.self_filter_mode != "off"};
@@ -1528,7 +1562,8 @@ std::shared_ptr<typename Action::Result> PlanningNode::run_action(
     auto stopped = [&] { return cancelled() || elapsed_ms(started) >= timeout * 1000.; };
     outcome = move_lever(*goal, task_id, stopped, feedback);
   }
-  else if constexpr (std::is_same_v<Action, interfaces::action::DualPick>) {
+  else if constexpr (std::is_same_v<Action, interfaces::action::DualPick> ||
+                     std::is_same_v<Action, interfaces::action::DualPlace>) {
     auto stopped = [&] { return cancelled() || elapsed_ms(started) >= timeout * 1000.; };
     auto report = [&](const std::string &stage, const std::string &group, const std::string &message) {
       auto value = std::make_shared<typename Action::Feedback>();
@@ -1537,7 +1572,12 @@ std::shared_ptr<typename Action::Result> PlanningNode::run_action(
       value->message = message;
       handle->publish_feedback(value);
     };
-    auto dual = dual_pick(*goal, task_id, stopped, report);
+    auto dual = [&] {
+      if constexpr (std::is_same_v<Action, interfaces::action::DualPick>)
+        return dual_pick(*goal, task_id, stopped, report);
+      else
+        return dual_place(*goal, task_id, stopped, report);
+    }();
     if (!rclcpp::ok()) return nullptr;
     return std::make_shared<typename Action::Result>(std::move(dual));
   }
@@ -1545,7 +1585,8 @@ std::shared_ptr<typename Action::Result> PlanningNode::run_action(
     outcome = manipulate(&goal->pick, &goal->place, timeout, cancelled, feedback, started, task_id);
   auto result = std::make_shared<typename Action::Result>();
   result->success = outcome.success;
-  if constexpr (!std::is_same_v<Action, interfaces::action::DualPick>) {
+  if constexpr (!std::is_same_v<Action, interfaces::action::DualPick> &&
+                !std::is_same_v<Action, interfaces::action::DualPlace>) {
     result->execution_requested = outcome.execution_requested;
     result->execution_completed = outcome.execution_completed;
   }

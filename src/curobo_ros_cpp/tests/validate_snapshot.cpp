@@ -11,6 +11,21 @@
 #include "curobo_ros_cpp/node.hpp"
 // 回放一份抓放快照，确认规划结果和当时记录的轨迹一致。不下发控制器。
 using namespace curobo_ros_cpp;
+namespace {
+struct ReplayStateDirectory {
+  std::filesystem::path path;
+  ReplayStateDirectory() {
+    auto pattern = (std::filesystem::temp_directory_path() / "curobo-snapshot-XXXXXX").string();
+    const auto directory = ::mkdtemp(pattern.data());
+    if (!directory) throw std::runtime_error("cannot create temporary snapshot state directory");
+    path = directory;
+  }
+  ~ReplayStateDirectory() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path, ignored);
+  }
+};
+}  // namespace
 // 从快照 YAML 读一个位姿。缺字段时保持零。
 geometry_msgs::msg::Pose read_pose(const YAML::Node &value) {
   geometry_msgs::msg::Pose p;
@@ -71,9 +86,11 @@ int main(int argc, char **argv) {
       throw std::runtime_error("set CUROBO_SNAPSHOT_DIR to the case.yaml and cloud.bin directory");
     const std::filesystem::path fixture_directory(directory);
     const auto fixture = YAML::LoadFile((fixture_directory / "case.yaml").string());
+    const ReplayStateDirectory replay_state;
     rclcpp::NodeOptions options;
     options.append_parameter_override("execute_trajectory", false);
     options.append_parameter_override("pointcloud_prewarm", false);
+    options.append_parameter_override("held_state_file", (replay_state.path / "held_payloads.yaml").string());
     auto node = std::make_shared<PlanningNode>(options);
     if (node->execution->enabled())
       throw std::runtime_error("validation requires execute_trajectory=false");
@@ -173,11 +190,20 @@ int main(int argc, char **argv) {
         std::cout << "FK_ERROR " << tools[i] << " " << error << std::endl;
         if (error > 1e-5) throw std::runtime_error("native fixed transform FK mismatch");
       }
+      auto invalid_pick = pick;
+      invalid_pick.close_position = invalid_pick.open_position;
+      const auto bad_pick_result = node->manipulate(
+          &invalid_pick, nullptr, 180., [] { return false; }, [](const auto &, const auto &) {},
+          Clock::now(), "snapshot_invalid_pick");
+      if (bad_pick_result.success || !node->planner->payloads().empty())
+        throw std::runtime_error("invalid pick changed the held-object state");
       for (int run = 0; run < 3; ++run) {
         const auto start = Clock::now();
+        const bool publish_block = run == 2;
         auto result = node->manipulate(
             &pick, nullptr, 180., [] { return false; },
-            [](const auto &stage, const auto &) { std::cout << "STAGE " << stage << std::endl; });
+            [](const auto &stage, const auto &) { std::cout << "STAGE " << stage << std::endl; },
+            start, publish_block ? "snapshot_pick" : "");
         std::cout << "PICK_RUN " << run << " success=" << result.success
                   << " wall_ms=" << elapsed_ms(start) << " process_ms=" << elapsed_ms(process)
                   << " stage=" << result.stage << " message=" << result.message
@@ -203,21 +229,24 @@ int main(int argc, char **argv) {
         check_output(result.trajectory);
         for (const auto &trajectory : result.trajectories) check_output(trajectory);
         std::cout << "TASK_OUTPUT_NO_WHEELS_PASS " << expected_names.size() << std::endl;
+        const auto &payloads = node->planner->payloads();
+        if (publish_block ? payloads.size() != 1 || payloads.front().group != pick.group_name
+                          : !payloads.empty())
+          throw std::runtime_error("pick payload state differs from publication mode");
       }
 
-      auto invalid_pick = pick;
-      invalid_pick.close_position = invalid_pick.open_position;
-      const auto bad_pick_result = node->manipulate(&invalid_pick, nullptr, 180., [] { return false; },
-                                                    [](const auto &, const auto &) {});
-      if (bad_pick_result.success) throw std::runtime_error("invalid pick goal was accepted");
       auto confirm = replay->create_client<std_srvs::srv::SetBool>("/confirm_held_object");
-      for (const bool holding : {true, false}) {
+      auto check_held_service = [&](bool holding) {
         auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
         request->data = holding;
         auto reply = confirm->async_send_request(request);
         if (reply.wait_for(std::chrono::seconds(2)) != std::future_status::ready || !reply.get()->success)
-          throw std::runtime_error("invalid request lost the preceding successful pick");
-      }
+          throw std::runtime_error("failed to read or clear the automatically registered payload");
+      };
+      check_held_service(true);
+      check_held_service(false);
+      if (!node->planner->payloads().empty())
+        throw std::runtime_error("cleared payload is still attached");
       const auto both_start = node->robot->check(joint_map, "both_arms", false);
       std::cout << "BOTH_START_FCL " << (both_start ? both_start->message() : "clear") << std::endl;
       Trajectory both_hold;
@@ -426,7 +455,12 @@ int main(int argc, char **argv) {
       if (pick_result.wait_for(std::chrono::seconds(60)) != std::future_status::ready)
         throw std::runtime_error("pick action timeout");
       std::cout << "PICK_ACTION " << pick_result.get().result->success << std::endl;
-      if (!pick_result.get().result->success) status = 1;
+      if (pick_result.get().result->success) {
+        check_held_service(true);
+        check_held_service(false);
+      } else {
+        status = 1;
+      }
       {
         std::unique_lock<std::mutex> held_operation(node->operation);
         auto queued_pick = [&](double timeout) {

@@ -67,20 +67,22 @@ curobo_ros_cpp/
 │   ├── Scene                              # 固定容量的立方体、网格、体素
 │   └── 本工程依赖的 fast 接口
 │       ├── update_fixed_transforms        # 躯干、头、被锁的另一只臂随反馈更新，不重建求解器
-│       ├── set_tool_upright               # keep_tool_z_vertical：运动中的工具 Z 轴偏好竖直
+│       ├── set_tool_upright               # keep_tool_z_vertical：运动中的持物工具 Z 轴偏好竖直
 │       └── set_joint_tracking             # MPC 在末端零空间里跟踪构型，l 或 zero
 ├── .venv/.../warp                         # mesh 碰撞后端；头文件给编译，warp.so 打进运行库
 └── cpp_runtime/robot/tools/export_robot_aot.py
                                            # export_artifacts.py 调用它，按目标 GPU 出内核
 ```
 
-`update_fixed_transforms` 会写进运动学、逆解、轨迹优化和 MPC，夹爪与被锁关节变了以后，下一次求解用的是新几何。`set_tool_upright` 只加在正在动的那只工具上，权重来自 `keep_tool_z_vertical`。`set_joint_tracking` 用末端雅可比的零空间把关节往 `mpc_posture` 收，不把末端从目标上拉开。
+`update_fixed_transforms` 会写进运动学、逆解、轨迹优化和 MPC，夹爪与被锁关节变了以后，下一次求解用的是新几何。`keep_tool_z_vertical` 控制 TrajOpt 的工具 Z 轴竖直偏好，仅对本次运动且已附着工件的工具启用。联合抓放在闭合后附着工件，释放后解除。单独抓取后用持物确认服务更新附着状态。`set_joint_tracking` 用末端雅可比的零空间把关节往 `mpc_posture` 收，不把末端从目标上拉开。
 
 这些接口必须在这份 fast 源码里。换提交、机器人模型、控制点数、内部插值或 `CUROBO_CUDA_ARCH` 之后，要重新导出 `artifacts`，并重新跑 `build.sh`。`CUROBO_CUDA_ARCH` 未设置时脚本使用 87。
 
 配置阶段会同时检查 fast 头文件和 `libcurobo_robot_runtime.so` 是否提供
-`plan_optimized`、`classify_configurations`、`last_trajopt_graph_timing`、
-`last_timeopt_capacity_diagnostics` 和 `update_joint_goal`。发布时先合入提供这些接口的 fast 提交，并用同一修订生成头文件和运行库。
+`plan_optimized`、`classify_configurations`、`diagnose_rrt_state`、`last_trajopt_graph_timing`、
+`last_timeopt_capacity_diagnostics`、`last_timeopt_candidate_diagnostics` 和 `update_joint_goal`。
+失败日志会输出 RRT／PRM 起终点拒绝项，以及 TrajOpt 候选的位姿、定时和稠密验收结果。
+发布时使用同一修订的 fast 头文件和原生运行库。
 
 ## 构建
 
@@ -138,7 +140,7 @@ ros2 launch curobo_ros_cpp curobo_motion_planning_deploy.launch.py mode:=deploy
 ├── 选 2 条种子                            # trajopt_num_seeds
 ├── 关节空间直线铺成 16 点 B 样条           # 内部再插 trajopt_interpolation_steps=2
 ├── L-BFGS 50 步                           # 末端误差、平滑、球体对点云网格的碰撞
-│   └── keep_tool_z_vertical               # 中间姿态偏好工具 Z 轴竖直
+│   └── keep_tool_z_vertical               # 携物运动的中间姿态偏好工具 Z 轴竖直
 ├── 终点再做一次 FCL
 └── 按 interpolation_dt 采样，再按 velocity_scale 拉长时间
     └── 失败且图搜索是 rrt                 # 第 2、3 次才允许双向 RRT，给样条换初值
@@ -193,38 +195,61 @@ MPC 从第一条预测起要求点云持续更新，点云过期后退出跟随�
 正尺寸、预抓取／抓取／抬升偏移和开闭目标。`waypoints` 与 `end_pose` 留空。
 
 `publish_trajectory: false` 返回可检查的完整轨迹。`publish_trajectory: true` 在部署模式下
-把通过验收的轨迹作为同一 UUID 的最终块交给执行桥接。Action 返回规划及提交结果，
-实测完成从同 UUID 的 `/inex/execution_status` 确认。两臂在抓取位停稳后一起闭爪，
+按同一 UUID 提交轨迹。首块在下探结束时停稳，最终块追加闭爪与抬升。Action 返回规划及提交结果，
+实测完成从同 UUID 的 `/inex/execution_status` 确认。两侧夹爪在前往预抓取位时张开，
+桥接在预抓取位停稳并确认两侧张开到位后才开始下探。两臂在抓取位停稳后一起闭爪，
 桥接等两侧新鲜夹爪反馈均到位后才执行抬升。
+
+预抓取段检查环境碰撞，FCL 按轨迹采样两侧的夹爪开度。直线下探、闭爪和直线抬升跳过环境碰撞，继续检查自碰撞、工件及关节限位。下探和闭爪只允许指定指尖接触同侧工件。
 
 ```bash
 ros2 action send_goal /dual_pick curobo_ros_interfaces/action/DualPick "$(cat dual_pick_goal.yaml)" --feedback
 ```
 
-现场确认夹持状态后，`/confirm_held_object_left` 和 `/confirm_held_object_right` 可分别用
-`std_srvs/srv/SetBool` 确认或清除本侧持物。`/confirm_held_object` 继续用于单工件任务。
+完整轨迹通过验收后，规划节点在发布最终轨迹块前登记两侧工件。仅预览时，持物登记保持原样。
+`/confirm_held_object_left` 和 `/confirm_held_object_right` 可分别清除本侧登记。
+
+### 双臂同时放置
+
+`/dual_place` 使用 `curobo_ros_interfaces/action/DualPlace`，两侧各传一个 `PlaceTask`，
+分别指定 `left_arm` 和 `right_arm`，`waypoints` 与 `end_pose` 留空。
+规划节点使用两侧已经登记的工件几何。两臂一起到预放置位，直线下放，
+在放置位停稳后同时释放，桥接确认夹爪到位后执行撤退。
+
+`publish_trajectory: false` 返回预览轨迹，保留两侧持物登记。
+`publish_trajectory: true` 时首块在下探结束时停稳，最终块追加释放和撤退。
+完整轨迹通过验收后解除两侧持物登记，再发布最终轨迹块。
 
 ### 单独抓取
 
-单独执行 `/pick` 的轨迹并确认夹爪确实抓住工件后，调用：
+部署模式下，`/pick` 完成规划后、发布最终轨迹块前登记该侧工件，无需等待桥接或夹爪反馈。
+`stop_at_pick: true` 只规划到接触位，持物登记保持原样。
+后续可提交 `/plan_joint_goal`、`/plan_pose_goal`、`/follow_mpc` 或同侧 `/place`。
+点云模式启用时，登记后需收到新一帧点云，并用与该帧对齐的关节反馈计算工件位置。
+规划器从环境点云中扣除持物滤除盒内的点。`held_object_filter_padding` 设置每个面的外扩量，
+`held_object_filter_tool_z_offset` 设置盒中心沿夹爪局部 Z 轴的偏移，单位均为米，参数默认值为 `0`。
+部署配置为每面外扩 `0.030 m`，中心沿夹爪局部 Z 轴偏移 `-0.020 m`。碰撞验收使用登记的工件尺寸和位姿。
+
+`/place` 完成规划验收后，在发布最终轨迹块前自动清除放置侧的持物登记，保留另一侧的登记。
+若需手动清除，例如确认空抓，可以调用对应侧的服务：
 
 ```bash
-ros2 service call /confirm_held_object std_srvs/srv/SetBool '{data: true}'
+ros2 service call /confirm_held_object_left std_srvs/srv/SetBool '{data: false}'
 ```
 
-随后可提交 `/plan_joint_goal`、`/plan_pose_goal`、`/follow_mpc` 或同侧 `/place`。
-节点在本次进程内保留一个已确认的工件，用点云采集时刻的关节反馈计算工件位置，
-从环境点云里扣除工件包围盒内的点。附着的负载仍参与碰撞检查。
-点云模式启用时，确认后需收到新一帧点云，且工件所在手臂的关节反馈能与该帧对齐。
+右臂使用 `/confirm_held_object_right`。服务的 `true` 只检查该侧是否已有登记。
+联合 `/pick_place` 在同一任务内管理工件。
 
-执行 `/place` 并确认工件已释放后，调用：
+### 持物登记保存
 
-```bash
-ros2 service call /confirm_held_object std_srvs/srv/SetBool '{data: false}'
-```
-
-空抓时同样用 `false` 清除待确认的抓取。桥接模式下，先等对应轨迹最终块完成，再人工确认抓取或释放。
-联合 `/pick_place` 仍在同一任务内管理工件。
+部署配置的 `held_state_file` 默认为 `~/lycus_v2/state/held_payloads.yaml`。
+独立抓取、双臂放置和持物清除会原子更新文件，规划节点启动时从文件恢复两侧持物登记和碰撞模型。
+文件顶部的 `holding.left_arm` 和 `holding.right_arm` 各取 `0`（未持物）或 `1`（持物）。
+下方 `payloads` 保留两侧最后记录的负载几何，清除或放置只清零对应开关。手动切换时编辑开关，
+保留下面的负载条目，然后重启规划节点。设为 `1` 的手臂须已有负载条目。
+旧文件没有 `holding` 时，仍按已有负载条目恢复，下次保存会写入开关。
+首次运行时，从空的持物登记开始。文件内容无效时，规划节点会报错并停止启动。
+设置空字符串关闭保存和恢复。离线回放和独立工作区请设独立的状态文件路径或关闭保存。
 
 ## 旧任务客户端与实机部署
 
@@ -289,7 +314,7 @@ ROS_DOMAIN_ID=176 build/curobo_ros_cpp/validate_snapshot \
   -p execute_trajectory:=false
 ```
 
-`validate_executor` 自行启动假控制器，验证分块续接、取消和确认超时。`validate_snapshot` 使用已录制的关节、TF 和点云，覆盖碰撞、抓放、规划服务和 MPC。使用隔离的 ROS 域，回放目录应包含 `case.yaml`、`cloud.bin` 和对应的参数文件，规划产物从节点配置的 `artifacts_directory` 读取。
+`validate_executor` 自行启动假控制器，验证分块续接、取消和确认超时。`validate_snapshot` 使用已录制的关节、TF 和点云，覆盖碰撞、抓放、规划服务和 MPC，持物登记写入每次回放自身的临时文件。使用隔离的 ROS 域，回放目录应包含 `case.yaml`、`cloud.bin` 和对应的参数文件，规划产物从节点配置的 `artifacts_directory` 读取。
 
 ## 离线导出
 

@@ -74,6 +74,7 @@ class RobotModel {
              const std::string &profile_file, const std::string &config_directory,
              const std::string &geometry_directory,
              std::optional<double> self_filter_sphere_padding = std::nullopt);
+  ~RobotModel();
   const RobotProfile profile;  // 加载后只读的机器人配置
   JointMap defaults;                              // 求解和预热使用的默认关节位置
   std::vector<std::string> full_joint_names;      // 全身独立关节，含双臂和夹爪
@@ -95,6 +96,17 @@ class RobotModel {
   std::optional<Collision> check(const JointMap &state, const std::string &group,
                                  bool environment = true, bool contact = false,
                                  const Payloads &payloads = {}, const Payloads &grasp_targets = {}) const;
+  struct BatchCollision {
+    size_t sample_index = 0;
+    Collision collision;
+  };
+  // 并行批量 FCL 检查。active_joints 为每个样本覆盖的关节名，samples 为扁平数组（N * active_joints.size()）。
+  // 返回最早（最小 sample_index）发生的碰撞，无碰撞时返回空。
+  std::optional<BatchCollision> check_batch(
+      const JointMap &base_state, const std::vector<std::string> &active_joints,
+      const std::vector<double> &samples, const std::string &group,
+      bool environment = true, bool contact = false,
+      const Payloads &payloads = {}, const Payloads &grasp_targets = {}) const;
   // 返回与输入点一一对应的本体掩码，真表示落入运动连杆的膨胀几何。
   // padding 为膨胀距离，budget_ms 为处理预算。超时时保留已算掩码，未检查项为假。
   std::vector<bool> self_mask(const std::vector<Point> &points, const JointMap &state,
@@ -126,6 +138,21 @@ class RobotModel {
   std::vector<urdf::JointConstSharedPtr> joints_;         // URDF 关节，含固定关节
   std::map<std::string, std::vector<urdf::JointConstSharedPtr>> tool_chains_;  // 各组根到工具的关节链
   std::vector<MeshGeometry> meshes_;                      // 全部连杆碰撞网格
+  struct CompiledJoint {
+    enum class Kind : uint8_t { Fixed, Revolute, Prismatic };
+    size_t parent_idx = 0;
+    size_t child_idx = 0;
+    Transform origin = Transform::Identity();
+    Kind kind = Kind::Fixed;
+    Eigen::Vector3d axis = Eigen::Vector3d::UnitZ();
+    int source_joint_idx = -1;
+    double multiplier = 1.;
+    double offset = 0.;
+  };
+  std::map<std::string, size_t> link_indices_;            // 连杆名到紧凑索引（0 为 base_）
+  std::map<std::string, size_t> full_joint_indices_;      // 活动关节名到 full_joint_names 索引
+  std::vector<CompiledJoint> compiled_joints_;            // 预编译拓扑正运动学表
+  std::vector<size_t> mesh_link_indices_;                 // 每个碰撞网格所属连杆索引
   struct Sphere {
     Eigen::Vector3d center;
     double radius_squared;
@@ -155,6 +182,15 @@ class RobotModel {
   std::set<std::string> feedback_joints(const std::set<std::string> &links) const;
   // check 会改写网格位姿。查询和环境替换共用这把锁。
   mutable std::mutex query_mutex_;
+  struct BatchPool;
+  mutable std::unique_ptr<BatchPool> batch_pool_;
+  mutable std::vector<std::vector<MeshCollisionObject>> worker_meshes_;
+  mutable std::vector<std::vector<Transform>> worker_poses_;
+  mutable std::vector<std::vector<double>> worker_q_;
+  void ensure_environment_locked(bool environment) const;
+  std::vector<double> pack_joint_values(const JointMap &state) const;
+  void forward_indexed(const std::vector<double> &joint_values,
+                       std::vector<Transform> &poses) const;
   // 读取关节位置。mimic 关节按 URDF 公式换算，并用 visited 防止循环引用。
   double joint_value(const std::string &name, const JointMap &values,
                      std::set<std::string> &visited) const;

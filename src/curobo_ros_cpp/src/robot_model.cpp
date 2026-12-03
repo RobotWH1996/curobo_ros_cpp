@@ -3,8 +3,11 @@
 #include "curobo_ros_cpp/robot_model.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <queue>
 #include <sstream>
@@ -153,6 +156,73 @@ void MeshCollisionObject::set_mesh_pose(const Transform &pose) {
   aabb.max_ = (center + half_size).array() + padding;
 }
 
+struct RobotModel::BatchPool {
+  explicit BatchPool(unsigned max_workers) {
+    threads.reserve(max_workers > 1 ? max_workers - 1 : 0);
+    for (unsigned id = 1; id < max_workers; ++id) {
+      threads.emplace_back([this, id] {
+        uint64_t seen = 0;
+        while (true) {
+          std::function<void(unsigned)> fn;
+          {
+            std::unique_lock<std::mutex> lock(mutex);
+            start_cv.wait(lock, [&] { return stop || epoch != seen; });
+            if (stop) return;
+            seen = epoch;
+            if (id < active_workers) fn = task;
+          }
+          if (fn) {
+            fn(id);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (--remaining == 0) done_cv.notify_one();
+          }
+        }
+      });
+    }
+  }
+
+  ~BatchPool() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stop = true;
+    }
+    start_cv.notify_all();
+    for (auto &thread : threads)
+      if (thread.joinable()) thread.join();
+  }
+
+  void run(unsigned num_workers, const std::function<void(unsigned)> &fn) {
+    if (num_workers <= 1) {
+      fn(0);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      task = fn;
+      active_workers = num_workers;
+      remaining = num_workers - 1;
+      ++epoch;
+    }
+    start_cv.notify_all();
+    fn(0);
+    std::unique_lock<std::mutex> lock(mutex);
+    done_cv.wait(lock, [&] { return remaining == 0; });
+    task = nullptr;
+  }
+
+  std::mutex mutex;
+  std::condition_variable start_cv;
+  std::condition_variable done_cv;
+  std::function<void(unsigned)> task;
+  uint64_t epoch = 0;
+  unsigned active_workers = 0;
+  unsigned remaining = 0;
+  bool stop = false;
+  std::vector<std::thread> threads;
+};
+
+RobotModel::~RobotModel() = default;
+
 // 读 URDF、默认姿态和碰撞网格，并建好允许忽略的连杆对。
 RobotModel::RobotModel(const std::string &urdf, const std::string &robot_yaml,
                        const std::string &profile_file, const std::string &config_directory,
@@ -296,6 +366,56 @@ RobotModel::RobotModel(const std::string &urdf, const std::string &robot_yaml,
       tool_chains_.emplace(group_name, std::move(chain));
     }
   }
+  link_indices_[base_] = 0;
+  for (size_t i = 0; i < full_joint_names.size(); ++i)
+    full_joint_indices_[full_joint_names[i]] = i;
+  compiled_joints_.reserve(joints_.size());
+  for (const auto &joint : joints_) {
+    const size_t parent_idx = link_indices_.at(joint->parent_link_name);
+    const size_t child_idx = link_indices_.size();
+    link_indices_.emplace(joint->child_link_name, child_idx);
+    CompiledJoint compiled;
+    compiled.parent_idx = parent_idx;
+    compiled.child_idx = child_idx;
+    compiled.origin = urdf_origin(joint->parent_to_joint_origin_transform);
+    if (joint->type != urdf::Joint::FIXED) {
+      const Eigen::Vector3d axis(joint->axis.x, joint->axis.y, joint->axis.z);
+      if (joint->type == urdf::Joint::PRISMATIC) {
+        compiled.kind = CompiledJoint::Kind::Prismatic;
+        compiled.axis = axis;
+      } else {
+        compiled.kind = CompiledJoint::Kind::Revolute;
+        compiled.axis = axis.normalized();
+      }
+      double multiplier = 1., offset = 0.;
+      auto source = joint;
+      std::set<std::string> visited;
+      while (source->mimic) {
+        if (!visited.insert(source->name).second) throw std::runtime_error("cyclic mimic joint");
+        offset += multiplier * source->mimic->offset;
+        multiplier *= source->mimic->multiplier;
+        source = urdf_.getJoint(source->mimic->joint_name);
+        if (!source) throw std::runtime_error("missing mimic source joint");
+      }
+      compiled.source_joint_idx = static_cast<int>(full_joint_indices_.at(source->name));
+      compiled.multiplier = multiplier;
+      compiled.offset = offset;
+    }
+    compiled_joints_.push_back(std::move(compiled));
+  }
+  mesh_link_indices_.reserve(meshes_.size());
+  for (const auto &mesh : meshes_) mesh_link_indices_.push_back(link_indices_.at(mesh.link));
+  const unsigned max_workers = std::min(6u, std::max(1u, std::thread::hardware_concurrency()));
+  worker_meshes_.resize(max_workers);
+  worker_poses_.resize(max_workers);
+  worker_q_.resize(max_workers);
+  for (unsigned w = 0; w < max_workers; ++w) {
+    worker_meshes_[w].reserve(meshes_.size());
+    for (const auto &mesh : meshes_) worker_meshes_[w].emplace_back(mesh.model);
+    worker_poses_[w].resize(link_indices_.size(), Transform::Identity());
+    worker_q_[w].resize(full_joint_names.size(), 0.);
+  }
+  batch_pool_ = std::make_unique<BatchPool>(max_workers);
 }
 
 // 解析 mimic 关节。visited 用来发现循环引用。
@@ -406,23 +526,7 @@ Transform RobotModel::tool(const JointMap &state, const std::string &group) cons
 std::set<std::string> RobotModel::tool_feedback_joints(const std::string &group) const {
   return feedback_joints({profile.tools.at(group)});
 }
-// 先摆好网格，再查自碰撞、环境和携物。
-std::optional<Collision> RobotModel::check(const JointMap &state, const std::string &group,
-                                           bool environment, bool contact,
-                                           const Payloads &payloads, const Payloads &grasp_targets) const {
-  std::lock_guard<std::mutex> guard(query_mutex_);
-  const auto transforms = forward(state);
-  const auto &links = collision_groups_.at(group);
-  const auto &moving = links.moving_links;
-  for (const auto &mesh : meshes_)
-    mesh.object->set_mesh_pose(transforms.at(mesh.link));
-  for (const auto &pair : links.self_pairs) {
-    const auto &first = meshes_[pair.first];
-    const auto &second = meshes_[pair.second];
-    if (first.object->getAABB().overlap(second.object->getAABB()) &&
-        intersects(*first.object, *second.object))
-      return Collision{"self", first.link, second.link};
-  }
+void RobotModel::ensure_environment_locked(bool environment) const {
   if (environment && pending_environment_) {
     const auto &mesh = *pending_environment_;
     if (!mesh.vertices.empty() && !mesh.faces.empty())
@@ -450,6 +554,57 @@ std::optional<Collision> RobotModel::check(const JointMap &state, const std::str
     }
     pending_voxels_.reset();
   }
+}
+
+std::vector<double> RobotModel::pack_joint_values(const JointMap &state) const {
+  std::vector<double> values(full_joint_names.size());
+  for (size_t i = 0; i < full_joint_names.size(); ++i) {
+    const auto &name = full_joint_names[i];
+    const auto found = state.find(name);
+    const double value = found == state.end() ? defaults.at(name) : found->second;
+    if (!std::isfinite(value)) throw std::runtime_error("nonfinite joint " + name);
+    values[i] = value;
+  }
+  return values;
+}
+
+void RobotModel::forward_indexed(const std::vector<double> &joint_values,
+                                 std::vector<Transform> &poses) const {
+  poses.resize(link_indices_.size());
+  poses[0] = Transform::Identity();
+  for (const auto &joint : compiled_joints_) {
+    Transform local = joint.origin;
+    if (joint.kind != CompiledJoint::Kind::Fixed) {
+      const double q = joint_values[joint.source_joint_idx] * joint.multiplier + joint.offset;
+      if (joint.kind == CompiledJoint::Kind::Prismatic)
+        local.translate(joint.axis * q);
+      else
+        local.rotate(Eigen::AngleAxisd(q, joint.axis));
+    }
+    poses[joint.child_idx] = poses[joint.parent_idx] * local;
+  }
+}
+
+// 先摆好网格，再查自碰撞、环境和携物。
+std::optional<Collision> RobotModel::check(const JointMap &state, const std::string &group,
+                                           bool environment, bool contact,
+                                           const Payloads &payloads, const Payloads &grasp_targets) const {
+  std::lock_guard<std::mutex> guard(query_mutex_);
+  const auto values = pack_joint_values(state);
+  std::vector<Transform> poses;
+  forward_indexed(values, poses);
+  const auto &links = collision_groups_.at(group);
+  const auto &moving = links.moving_links;
+  for (size_t i = 0; i < meshes_.size(); ++i)
+    meshes_[i].object->set_mesh_pose(poses[mesh_link_indices_[i]]);
+  for (const auto &pair : links.self_pairs) {
+    const auto &first = meshes_[pair.first];
+    const auto &second = meshes_[pair.second];
+    if (first.object->getAABB().overlap(second.object->getAABB()) &&
+        intersects(*first.object, *second.object))
+      return Collision{"self", first.link, second.link};
+  }
+  ensure_environment_locked(environment);
   if (environment && (environment_ || voxel_manager_))
     for (size_t index : links.moving_meshes) {
       const auto &mesh = meshes_[index];
@@ -481,7 +636,8 @@ std::optional<Collision> RobotModel::check(const JointMap &state, const std::str
     std::set<std::string> allowed{tool_name, substitute(profile.gripper_base_pattern, "{side}", side)};
     for (const auto &name : profile.contact_links(payload.group)) allowed.insert(name);
     auto geometry = std::make_shared<fcl::Boxd>(payload.size.x(), payload.size.y(), payload.size.z());
-    auto object = std::make_unique<fcl::CollisionObjectd>(geometry, transforms.at(tool_name) * payload.in_tool);
+    auto object = std::make_unique<fcl::CollisionObjectd>(
+        geometry, poses[link_indices_.at(tool_name)] * payload.in_tool);
     const bool payload_moves = moving.count(tool_name);
     for (const auto &mesh : meshes_)
       if (!allowed.count(mesh.link) && (payload_moves || moving.count(mesh.link)) &&
@@ -498,6 +654,204 @@ std::optional<Collision> RobotModel::check(const JointMap &state, const std::str
     carried.push_back({payload.group, payload_moves, std::move(object)});
   }
   return {};
+}
+
+std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
+    const JointMap &base_state, const std::vector<std::string> &active_joints,
+    const std::vector<double> &samples, const std::string &group,
+    bool environment, bool contact,
+    const Payloads &payloads, const Payloads &grasp_targets) const {
+  if (samples.empty()) return {};
+  const size_t stride = active_joints.size();
+  if (stride == 0 || samples.size() % stride != 0)
+    throw std::invalid_argument("invalid batch FCL sample dimensions");
+  const size_t count = samples.size() / stride;
+  const auto base_values = pack_joint_values(base_state);
+  std::vector<size_t> active_indices(stride);
+  for (size_t i = 0; i < stride; ++i) active_indices[i] = full_joint_indices_.at(active_joints[i]);
+
+  std::lock_guard<std::mutex> guard(query_mutex_);
+  ensure_environment_locked(environment);
+  const auto &links = collision_groups_.at(group);
+  const auto &moving = links.moving_links;
+  const bool check_env = environment && (environment_ || voxel_manager_);
+
+  std::vector<size_t> env_meshes;
+  if (check_env) {
+    env_meshes.reserve(links.moving_meshes.size());
+    for (size_t index : links.moving_meshes)
+      if (!contact || !links.contact_links.count(meshes_[index].link))
+        env_meshes.push_back(index);
+  }
+
+  struct PreparedGraspTarget {
+    std::string group;
+    Eigen::Vector3d size;
+    Transform pose;
+    std::vector<size_t> checked_meshes;
+  };
+  std::vector<PreparedGraspTarget> prepared_targets;
+  prepared_targets.reserve(grasp_targets.size());
+  for (const auto &target : grasp_targets) {
+    PreparedGraspTarget item;
+    item.group = target.group;
+    item.size = target.size;
+    item.pose = target.source_pose;
+    const auto jaws = profile.contact_links(target.group);
+    for (size_t m = 0; m < meshes_.size(); ++m)
+      if (moving.count(meshes_[m].link) &&
+          std::find(jaws.begin(), jaws.end(), meshes_[m].link) == jaws.end())
+        item.checked_meshes.push_back(m);
+    prepared_targets.push_back(std::move(item));
+  }
+
+  struct PreparedPayload {
+    std::string group;
+    size_t tool_link_idx = 0;
+    Transform in_tool = Transform::Identity();
+    bool moves = false;
+    Eigen::Vector3d size;
+    std::vector<size_t> checked_meshes;
+  };
+  std::vector<PreparedPayload> prepared_payloads;
+  prepared_payloads.reserve(payloads.size());
+  for (const auto &payload : payloads) {
+    PreparedPayload item;
+    item.group = payload.group;
+    const auto side = payload.group.substr(0, payload.group.find('_'));
+    const auto &tool_name = profile.tools.at(payload.group);
+    item.tool_link_idx = link_indices_.at(tool_name);
+    item.in_tool = payload.in_tool;
+    item.moves = moving.count(tool_name) > 0;
+    item.size = payload.size;
+    std::set<std::string> allowed{tool_name, substitute(profile.gripper_base_pattern, "{side}", side)};
+    for (const auto &name : profile.contact_links(payload.group)) allowed.insert(name);
+    for (size_t m = 0; m < meshes_.size(); ++m)
+      if (!allowed.count(meshes_[m].link) && (item.moves || moving.count(meshes_[m].link)))
+        item.checked_meshes.push_back(m);
+    prepared_payloads.push_back(std::move(item));
+  }
+
+  constexpr size_t kChunk = 8;
+  const unsigned max_workers = static_cast<unsigned>(worker_meshes_.size());
+  const unsigned num_workers =
+      count < 16 ? 1u : std::min<unsigned>(max_workers, static_cast<unsigned>((count + kChunk - 1) / kChunk));
+
+  std::atomic<size_t> next_index{0};
+  std::atomic<size_t> earliest_hit{count};
+  std::mutex result_mutex;
+  std::optional<BatchCollision> best_hit;
+  std::atomic_bool has_exception{false};
+  std::exception_ptr worker_exception;
+
+  auto run_worker = [&](unsigned worker_id) {
+    try {
+      auto &local_meshes = worker_meshes_[worker_id];
+      auto &poses = worker_poses_[worker_id];
+      auto &q = worker_q_[worker_id];
+      std::vector<fcl::CollisionObjectd> local_targets;
+      local_targets.reserve(prepared_targets.size());
+      // FCL constructs the local AABB by writing to the supplied geometry.
+      for (const auto &target : prepared_targets)
+        local_targets.emplace_back(std::make_shared<fcl::Boxd>(target.size), target.pose);
+      std::vector<fcl::CollisionObjectd> local_payloads;
+      local_payloads.reserve(prepared_payloads.size());
+      for (const auto &payload : prepared_payloads)
+        local_payloads.emplace_back(std::make_shared<fcl::Boxd>(payload.size));
+
+      auto evaluate = [&](size_t idx) -> std::optional<Collision> {
+        q = base_values;
+        const size_t offset = idx * stride;
+        for (size_t k = 0; k < stride; ++k) {
+          const double value = samples[offset + k];
+          if (!std::isfinite(value))
+            throw std::runtime_error("nonfinite joint " + active_joints[k]);
+          q[active_indices[k]] = value;
+        }
+        forward_indexed(q, poses);
+        for (size_t m = 0; m < local_meshes.size(); ++m)
+          local_meshes[m].set_mesh_pose(poses[mesh_link_indices_[m]]);
+        for (const auto &pair : links.self_pairs) {
+          auto &first = local_meshes[pair.first];
+          auto &second = local_meshes[pair.second];
+          if (first.getAABB().overlap(second.getAABB()) && intersects(first, second))
+            return Collision{"self", meshes_[pair.first].link, meshes_[pair.second].link};
+        }
+        if (check_env) {
+          for (size_t m : env_meshes) {
+            auto &mesh_obj = local_meshes[m];
+            if (environment_ && mesh_obj.getAABB().overlap(environment_->getAABB()) &&
+                intersects(mesh_obj, *environment_))
+              return Collision{"environment", meshes_[m].link, "environment"};
+            if (voxel_manager_ && intersects_manager(mesh_obj, *voxel_manager_))
+              return Collision{"environment", meshes_[m].link, "environment"};
+          }
+        }
+        for (size_t t = 0; t < prepared_targets.size(); ++t) {
+          auto &target_obj = local_targets[t];
+          for (size_t m : prepared_targets[t].checked_meshes) {
+            auto &mesh_obj = local_meshes[m];
+            if (target_obj.getAABB().overlap(mesh_obj.getAABB()) &&
+                intersects(target_obj, mesh_obj))
+              return Collision{"grasp_target", meshes_[m].link, prepared_targets[t].group};
+          }
+        }
+        for (size_t p = 0; p < prepared_payloads.size(); ++p) {
+          const auto &spec = prepared_payloads[p];
+          auto &payload_obj = local_payloads[p];
+          payload_obj.setTransform(poses[spec.tool_link_idx] * spec.in_tool);
+          payload_obj.computeAABB();
+          for (size_t m : spec.checked_meshes) {
+            auto &mesh_obj = local_meshes[m];
+            if (payload_obj.getAABB().overlap(mesh_obj.getAABB()) &&
+                intersects(payload_obj, mesh_obj))
+              return Collision{"payload_self", spec.group, meshes_[m].link};
+          }
+          if (spec.moves && check_env &&
+              ((environment_ && payload_obj.getAABB().overlap(environment_->getAABB()) &&
+                intersects(payload_obj, *environment_)) ||
+               (voxel_manager_ && intersects_manager(payload_obj, *voxel_manager_))))
+            return Collision{"payload_environment", spec.group, "environment"};
+          for (size_t other = 0; other < p; ++other) {
+            if ((spec.moves || prepared_payloads[other].moves) &&
+                payload_obj.getAABB().overlap(local_payloads[other].getAABB()) &&
+                intersects(payload_obj, local_payloads[other]))
+              return Collision{"payload_payload", spec.group, prepared_payloads[other].group};
+          }
+        }
+        return {};
+      };
+
+      while (!has_exception.load(std::memory_order_relaxed)) {
+        const size_t begin = next_index.fetch_add(kChunk, std::memory_order_relaxed);
+        if (begin >= count || begin >= earliest_hit.load(std::memory_order_relaxed)) break;
+        const size_t end = std::min(begin + kChunk, count);
+        for (size_t idx = begin; idx < end; ++idx) {
+          if (idx >= earliest_hit.load(std::memory_order_relaxed) ||
+              has_exception.load(std::memory_order_relaxed))
+            break;
+          if (auto hit = evaluate(idx)) {
+            size_t current = earliest_hit.load(std::memory_order_relaxed);
+            while (idx < current &&
+                   !earliest_hit.compare_exchange_weak(current, idx, std::memory_order_relaxed)) {
+            }
+            std::lock_guard<std::mutex> lock(result_mutex);
+            if (!best_hit || idx < best_hit->sample_index)
+              best_hit = BatchCollision{idx, std::move(*hit)};
+            break;
+          }
+        }
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(result_mutex);
+      if (!worker_exception) worker_exception = std::current_exception();
+      has_exception.store(true, std::memory_order_relaxed);
+    }
+  };
+
+  batch_pool_->run(num_workers, run_worker);
+  if (worker_exception) std::rethrow_exception(worker_exception);
+  return best_hit;
 }
 // 判断点是否落在运动连杆里。预算用完就停，剩下的点不算本体。
 std::vector<bool> RobotModel::self_mask(const std::vector<Point> &points, const JointMap &state,

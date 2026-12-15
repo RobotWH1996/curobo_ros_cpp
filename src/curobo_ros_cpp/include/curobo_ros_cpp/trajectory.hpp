@@ -69,7 +69,8 @@ struct BlendedTrajectory {
 // arm_joints 决定限位向量的顺序，返回映射后的段边界供调用方按阶段验收。
 BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
                                      const std::vector<std::string> &arm_joints,
-                                     const DynamicLimits &limits, const std::vector<bool> &contact);
+                                     const DynamicLimits &limits, const std::vector<bool> &contact,
+                                     const std::map<std::string, std::pair<double, double>> &bounds = {});
 // 检查每个插值区间的动态极值，判断是否需要调整时间。
 bool trajectory_needs_retiming(const Trajectory &trajectory,
                                const std::vector<std::string> &arm_joints,

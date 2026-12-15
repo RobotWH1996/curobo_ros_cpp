@@ -7,6 +7,13 @@ namespace curobo_ros_cpp {
 // 一个规划组的一套 GPU 运行状态。OPT 和 MPC 分别持有实例，避免共享控制点数、
 // 求解器状态和显存缓冲。该定义由规划器实现文件共享，只参与包内构建。
 struct NativePlanner::Group {
+  // OPT 与 PRM 使用相同的输入输出，调用处单独选择求解策略。
+  curobo::robot::MotionPlanningRequest motion_request();
+
+  // 行优先，每行 dof 个关节。非零表示违规，环境关闭时仍检查自碰撞。
+  std::vector<uint8_t> violations(const std::vector<float> &positions, bool environment = true);
+  bool valid(const std::vector<float> &positions, bool environment = true);
+
   // 批量接触 IK 可接收的样本数，同时决定输入和结果显存的预分配容量。
   static constexpr int kIkBatchCapacity = 513;
 
@@ -47,7 +54,7 @@ struct NativePlanner::Group {
   // start、goal、seed_goals 保存起点、目标关节与候选关节种子。
   // ik_goals、ik_quaternions 是工具位置与姿态，ik_current 和 ik_seeds_buffer 是逆解输入。
   // ik_solution、ik_position_error、ik_orientation_error、ik_collision 是逆解结果及误差代价。
-  DeviceArray<float> start, goal, seed_goals, ik_goals, ik_quaternions, ik_current, ik_seeds_buffer,
+  DeviceArray<float> start, goal, seed_goals, seeded_paths, ik_goals, ik_quaternions, ik_current, ik_seeds_buffer,
       ik_solution, ik_position_error, ik_orientation_error, ik_collision;
   // IK 成功标志、轨迹种子有效标志、OPT 成功标志，以及是否实际使用 RRT。
   DeviceArray<uint8_t> ik_success, seed_valid, success, used_rrt;

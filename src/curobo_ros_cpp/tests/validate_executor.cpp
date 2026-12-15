@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 启动假控制器，验证轨迹提交、续接、超时和取消。
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <condition_variable>
 #include <iostream>
 #include <thread>
 #include "curobo_ros_cpp/executor.hpp"
@@ -29,6 +30,7 @@ class MockController {
             std::lock_guard<std::mutex> guard(mutex_);
             commands.push_back(handle->get_goal()->trajectory);
           }
+          recorded_.notify_all();
           workers_.emplace_back([this, handle, generation] {
             auto result = std::make_shared<Follow::Result>();
             if (fail_execution) {
@@ -59,8 +61,14 @@ class MockController {
     for (auto &worker : workers_)
       if (worker.joinable()) worker.join();
   }
-  std::vector<Trajectory> snapshot() {
-    std::lock_guard<std::mutex> guard(mutex_);
+  // Action 的接受应答可能先于执行回调到达，按收到的指令数同步，避免读到上一段。
+  std::vector<Trajectory> snapshot(size_t expected = 0) {
+    std::unique_lock<std::mutex> guard(mutex_);
+    if (expected && (!recorded_.wait_for(guard, std::chrono::milliseconds(200),
+                                         [&] { return commands.size() >= expected; }) ||
+                     commands.size() != expected))
+      throw std::runtime_error("mock controller expected " + std::to_string(expected) +
+                               " commands, got " + std::to_string(commands.size()));
     return commands;
   }
   std::atomic_int delay_ms{0}, cancelled{0}, failed{0};
@@ -71,6 +79,7 @@ class MockController {
   rclcpp_action::Server<Follow>::SharedPtr server_;
   std::atomic_int generation_{0};
   std::mutex mutex_;
+  std::condition_variable recorded_;
   std::vector<Trajectory> commands;
   std::vector<std::thread> workers_;
 };
@@ -133,17 +142,18 @@ int main(int argc, char **argv) {
       executor.clear();
       executor.submit("left_arm", prefix, [] { return false; });
       executor.wait([] { return false; });
+      const auto prior = arms.size();
       auto extended = cumulative;
       executor.submit("left_arm", extended, [] { return false; });
-      const auto second_stamp = arm.snapshot().back().header.stamp;
+      const auto second_stamp = arm.snapshot(prior + 2).back().header.stamp;
       auto third = suffix;
       third.points.front() = suffix.points.back();
       third.points.front().time_from_start = duration(0.);
       third.points.back().positions[0] = .3;
       extended = concatenate({extended, third});
       executor.submit("left_arm", extended, [] { return false; });
-      arms = arm.snapshot();
-      grippers = gripper.snapshot();
+      arms = arm.snapshot(prior + 3);
+      grippers = gripper.snapshot(prior + 3);
       if (arms.back().header.stamp != second_stamp ||
           grippers.back().header.stamp != second_stamp ||
           std::abs(arms.back().points.front().positions[0] - .1) > 1e-8 ||
@@ -157,7 +167,7 @@ int main(int argc, char **argv) {
       fourth.points.back().positions[0] = .4;
       extended = concatenate({extended, fourth});
       executor.submit("left_arm", extended, [] { return false; });
-      const auto fourth_stamp = arm.snapshot().back().header.stamp;
+      const auto fourth_stamp = arm.snapshot(prior + 4).back().header.stamp;
       if (rclcpp::Time(fourth_stamp) <= rclcpp::Time(second_stamp))
         throw std::runtime_error("repeated late continuation kept the old origin");
       auto fifth = fourth;
@@ -166,7 +176,7 @@ int main(int argc, char **argv) {
       fifth.points.back().positions[0] = .5;
       extended = concatenate({extended, fifth});
       executor.submit("left_arm", extended, [] { return false; });
-      arms = arm.snapshot();
+      arms = arm.snapshot(prior + 5);
       if (arms.back().header.stamp != fourth_stamp ||
           std::abs(arms.back().points.front().positions[0] - .3) > 1e-8 ||
           std::abs(seconds(arms.back().points.back().time_from_start) - .6) > 1e-8)
@@ -232,7 +242,7 @@ int main(int argc, char **argv) {
       executor.clear();
       gripper.fail_execution = false;
       executor.submit("left_arm", prefix, [] { return false; });
-      arms = arm.snapshot();
+      arms = arm.snapshot(arm_goals_before + 1);
       if (arms.back().points.front().positions[0] != 0. ||
           std::abs(seconds(arms.back().points.back().time_from_start) - .4) > 1e-8)
         throw std::runtime_error("new task inherited a retired prefix");

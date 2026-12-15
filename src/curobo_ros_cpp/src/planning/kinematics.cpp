@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <limits>
+#include <random>
 #include <sstream>
 
 namespace curobo_ros_cpp {
@@ -133,9 +134,12 @@ PlanResult NativePlanner::inverse_kinematics(const std::string &name, const Join
   fill_targets(group, state, targets);
   const auto start = positions(group, state);
   group.ik_current.upload(start);
-  std::vector<float> seeds;
-  for (int i = 0; i < group.ik_seeds; ++i) seeds.insert(seeds.end(), start.begin(), start.end());
-  group.ik_seeds_buffer.upload(seeds);
+  if (!collision) {
+    std::vector<float> seeds;
+    seeds.reserve(size_t(group.ik_seeds) * start.size());
+    for (int i = 0; i < group.ik_seeds; ++i) seeds.insert(seeds.end(), start.begin(), start.end());
+    group.ik_seeds_buffer.upload(seeds);
+  }
   curobo::robot::IkSolveRequest request;
   request.goal_positions = group.ik_goals.get();
   request.goal_quaternions = group.ik_quaternions.get();
@@ -185,16 +189,102 @@ PlanResult NativePlanner::inverse_kinematics(const std::string &name, const Join
   for (int seed = 0; seed < request.num_solutions; ++seed)
     if (success[seed]) candidates.push_back(seed);
   if (collision && prefer_nearby) {
-    const auto distance = [&](int seed) {
+    // Prioritize proximal shoulder/elbow joints (J1..J4) over wrist joints (J5..J7) to keep the
+    // same kinematic branch (avoiding 180-230 deg elbow flips).
+    const auto joint_weight = [&](int j) -> double {
+      if (group.dof % 7 != 0) return 1.0;
+      static constexpr double kArmWeights[7] = {4.0, 4.0, 3.0, 3.0, 1.0, 1.0, 0.5};
+      return kArmWeights[j % 7];
+    };
+    const auto weighted_dist = [&](const std::vector<float> &row) -> double {
       double squared = 0.;
       for (int j = 0; j < group.dof; ++j) {
-        const double delta = solutions[seed * group.dof + j] - start[j];
-        squared += delta * delta;
+        const double delta = double(row[j]) - double(start[j]);
+        squared += joint_weight(j) * delta * delta;
       }
       return squared;
     };
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [&](int a, int b) { return distance(a) < distance(b); });
+    const auto proximal_span = [&](const std::vector<float> &row) -> double {
+      double span = 0.;
+      for (int j = 0; j < group.dof; ++j)
+        if (group.dof % 7 != 0 || (j % 7) < 4)
+          span = std::max(span, std::abs(double(row[j]) - double(start[j])));
+      return span;
+    };
+
+    std::vector<std::vector<float>> pool;
+    pool.reserve(candidates.size() + group.ik_seeds);
+    for (const int seed : candidates) {
+      std::vector<float> row(group.dof);
+      for (int j = 0; j < group.dof; ++j) row[j] = solutions[seed * group.dof + j];
+      pool.push_back(std::move(row));
+    }
+    std::stable_sort(pool.begin(), pool.end(),
+                     [&](const auto &a, const auto &b) { return weighted_dist(a) < weighted_dist(b); });
+
+    // Branch-consistency local IK pass: if global seeds found 0 solutions OR only elbow-flipped
+    // branches (J1..J4 jump > 1.4 rad), run a current-anchored perturbation pass.
+    if (pool.empty() || proximal_span(pool.front()) > 1.4) {
+      std::mt19937 local_rng(7919);
+      std::vector<float> local_seeds;
+      local_seeds.reserve(static_cast<size_t>(group.ik_seeds) * group.dof);
+      static constexpr double kSigmas[3] = {0.05, 0.14, 0.28};
+      for (int s = 0; s < group.ik_seeds; ++s) {
+        const bool blend_default = (s >= (group.ik_seeds * 2) / 3) &&
+                                   (group.default_position.size() == static_cast<size_t>(group.dof));
+        const double sigma = (s == 0) ? 0.0 : (blend_default ? 0.22 : kSigmas[(s - 1) % 3]);
+        std::normal_distribution<double> nd(0.0, sigma);
+        for (int j = 0; j < group.dof; ++j) {
+          const double anchor = blend_default
+                                    ? (0.75 * double(start[j]) + 0.25 * double(group.default_position[j]))
+                                    : double(start[j]);
+          const double val = (s == 0) ? anchor : (anchor + nd(local_rng));
+          local_seeds.push_back(static_cast<float>(
+              std::clamp(val, double(group.lower[j]), double(group.upper[j]))));
+        }
+      }
+      group.ik_seeds_buffer.upload(local_seeds);
+      auto local_req = request;
+      local_req.seed_positions = group.ik_seeds_buffer.get();
+      group.ik->solve(local_req);
+      const auto lflags = group.ik_success.host(group.ik_seeds);
+      const auto lsols = group.ik_solution.host(group.ik_seeds * group.dof);
+      for (int seed = 0; seed < group.ik_seeds; ++seed) {
+        if (!lflags[seed]) continue;
+        std::vector<float> row(group.dof);
+        for (int j = 0; j < group.dof; ++j) row[j] = lsols[seed * group.dof + j];
+        pool.push_back(std::move(row));
+      }
+      result.timing.ik_ms = elapsed_ms(before);
+      std::stable_sort(pool.begin(), pool.end(),
+                       [&](const auto &a, const auto &b) { return weighted_dist(a) < weighted_dist(b); });
+    }
+
+    int fcl_rejections = 0;
+    std::string first_collision;
+    for (const auto &row : pool) {
+      JointMap full = state;
+      for (int j = 0; j < group.dof; ++j) full[group.names[j]] = row[j];
+      if (const auto hit = robot_.check(full, name, true, false, payloads_)) {
+        if (fcl_rejections++ == 0) first_collision = hit->message();
+        continue;
+      }
+      trajectory_msgs::msg::JointTrajectoryPoint point;
+      point.positions.assign(row.begin(), row.end());
+      if (all_candidates) all_candidates->push_back(point.positions);
+      if (!result.success) {
+        result.trajectory.points.push_back(std::move(point));
+        result.success = true;
+        result.message = "IK success";
+      }
+      if (!all_candidates) break;
+    }
+    if (!result.success)
+      result.message = fcl_rejections > 0
+                           ? "FCL rejected all " + std::to_string(fcl_rejections) +
+                                 " successful IK candidates. First collision: " + first_collision
+                           : ik_failure_detail(group, request.num_solutions, collision);
+    return result;
   }
   int fcl_rejections = 0;
   std::string first_collision;

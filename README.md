@@ -10,26 +10,21 @@ ROS 2 Humble 的 C++ 规划节点。运行时只加载已经导出的 CUDA 内�
 curobo_ros_cpp/
 ├── src/curobo_ros_interfaces/          # 与 Python 工程共用的消息、服务、Action
 │   ├── srv/  PlanJointGoal PlanPoseGoal ComputeIK
-│   ├── action/  Pick Place PickPlace FollowMpc
+│   ├── action/  Pick Place DualPick DualPlace PickPlace CloseLever FollowMpc
 │   └── msg/  PickTask PlaceTask MotionWaypoint MpcTarget MpcPlan
 ├── src/curobo_ros_cpp/
 │   ├── include/curobo_ros_cpp/          # 安装给调用方的声明
 │   │   └── detail/                     # 包内实现头文件，不随安装分发
-│   ├── src/                            # C++ 实现文件
+│   ├── src/                            # 实现，详见 src/README.md
 │   │   ├── main.cpp                    # 进程入口
-│   │   ├── node.cpp                    # 参数、订阅、服务和 Action 工作线程
-│   │   ├── native_planner.cpp          # 初始化、规划组加载和关节同步
-│   │   ├── native_planner_world.cpp    # 场景、点云障碍和携物几何
-│   │   ├── native_planner_ik.cpp       # FK、雅可比和逆解
-│   │   ├── native_planner_trajopt.cpp  # OPT、RRT/PRM 回退和轨迹验收
-│   │   ├── native_planner_contact.cpp  # 接触段直线插补
-│   │   ├── native_planner_mpc.cpp      # 原生 MPC 求解与热启动状态
-│   │   ├── manipulation.cpp            # 抓放分段、合并、分块提交
-│   │   ├── mpc_follow.cpp              # /follow_mpc 周期求解
-│   │   ├── executor.cpp                # FollowJointTrajectory；deploy 下不启用
-│   │   ├── robot_model.cpp             # URDF、FCL 网格、自碰撞
-│   │   ├── pointcloud.cpp              # 裁剪、本体过滤
-│   │   └── trajectory.cpp              # 拼接、保持、时间缩放
+│   │   ├── ros/                        # 参数、话题、服务、Action 和 RViz
+│   │   ├── tasks/                      # 抓取、放置、扳手动作和持物状态
+│   │   ├── planning/                   # IK、TrajOpt 调度、接触插补和验收
+│   │   │   └── prm/                    # 直线走廊、双向搜索、平滑和兼容分支
+│   │   ├── scene/                      # 机器人模型、点云、GPU 场景和 FCL
+│   │   ├── trajectory/                 # 采样、拼接、动态限位和时间缩放
+│   │   ├── execution/                  # 控制器下发、续接和取消
+│   │   └── mpc/                        # 跟随、引导、绕行和预测求解
 │   ├── config/
 │   │   ├── debug.yaml                  # execute_trajectory: true，可视化开
 │   │   ├── deploy.yaml                 # execute_trajectory: false，只发话题
@@ -51,6 +46,8 @@ curobo_ros_cpp/
 
 `<group>` 是 `left_arm`、`right_arm`、`both_arms`。旧布局 `<group>/<knots>` 仍能读；新导出写到 `opt` 和 `mpc` 子目录。
 
+[源码导航与双臂抓取调用关系](src/curobo_ros_cpp/src/README.md)
+
 规划入口集中在 `include/curobo_ros_cpp/native_planner.hpp`。`detail/native_planner_group.hpp` 保存各规划实现共享的求解器实例与显存布局。轨迹工具、点云处理、CPU 碰撞模型和控制器执行各有对应头文件。头文件注释描述输入、单位、输出和状态约定，每个实现文件开头概述其职责。
 
 ## cuRobo fast
@@ -62,7 +59,7 @@ curobo_ros_cpp/
 ├── cpp_runtime/robot                      # C++17 / CUDA 运行时，build.sh 编这一层
 │   ├── Kinematics                         # 正运动学和雅可比
 │   ├── InverseKinematics                  # 多种子、批量逆解
-│   ├── MotionPlanner                      # 关节 / 位姿轨迹优化，失败后再接 RRT
+│   ├── MotionPlanner                      # 关节 / 位姿轨迹优化、PRM 路径精修
 │   ├── MpcController                      # 笛卡尔 MPC
 │   ├── Scene                              # 固定容量的立方体、网格、体素
 │   └── 本工程依赖的 fast 接口
@@ -74,12 +71,12 @@ curobo_ros_cpp/
                                            # export_artifacts.py 调用它，按目标 GPU 出内核
 ```
 
-`update_fixed_transforms` 会写进运动学、逆解、轨迹优化和 MPC，夹爪与被锁关节变了以后，下一次求解用的是新几何。`keep_tool_z_vertical` 控制 TrajOpt 的工具 Z 轴竖直偏好，仅对本次运动且已附着工件的工具启用。联合抓放在闭合后附着工件，释放后解除。单独抓取后用持物确认服务更新附着状态。`set_joint_tracking` 用末端雅可比的零空间把关节往 `mpc_posture` 收，不把末端从目标上拉开。
+`update_fixed_transforms` 会写进运动学、逆解、轨迹优化和 MPC，夹爪与被锁关节变了以后，下一次求解用的是新几何。`keep_tool_z_vertical` 控制 TrajOpt 的工具 Z 轴竖直偏好，仅对本次运动且已附着工件的工具启用。单臂抓取闭合后附着工件，放置释放后解除。`set_joint_tracking` 用末端雅可比的零空间把关节往 `mpc_posture` 收，不把末端从目标上拉开。
 
 这些接口必须在这份 fast 源码里。换提交、机器人模型、控制点数、内部插值或 `CUROBO_CUDA_ARCH` 之后，要重新导出 `artifacts`，并重新跑 `build.sh`。`CUROBO_CUDA_ARCH` 未设置时脚本使用 87。
 
 配置阶段会同时检查 fast 头文件和 `libcurobo_robot_runtime.so` 是否提供
-`plan_optimized`、`classify_configurations`、`diagnose_rrt_state`、`last_trajopt_graph_timing`、
+`plan_optimized`、`validate_configurations`、`diagnose_rrt_state`、`last_trajopt_graph_timing`、
 `last_timeopt_capacity_diagnostics`、`last_timeopt_candidate_diagnostics` 和 `update_joint_goal`。
 失败日志会输出 RRT／PRM 起终点拒绝项，以及 TrajOpt 候选的位姿、定时和稠密验收结果。
 发布时使用同一修订的 fast 头文件和原生运行库。
@@ -131,26 +128,18 @@ ros2 launch curobo_ros_cpp curobo_motion_planning_deploy.launch.py mode:=deploy
 
 ## 一次抓取怎么规划
 
-位姿目标默认最多尝试 3 次。第 1 次只做轨迹优化。默认配置 `rrt` 在第 2、3 次允许 RRT 给轨迹优化提供路径。仍然失败且有通过前置检查的关节目标时，再试一次 PRM，并验收生成的轨迹。`prm` 配置在直接轨迹优化尝试用完后走 PRM。
+两个启动配置均使用 `trajopt_graph_planner: biprm` 和 `prm_rrt_rescue: false`。四个取放接口的预抓取、预放置阶段都直接使用双向 PRM。
 
-```text
-预抓取 / 结束段（OPT）
-├── 逆解                                   # 位姿目标：32 个种子，从当前关节出发
-│   └── FCL 丢掉碰着的终点                 # 保留运动臂与另一臂、躯干的自碰撞
-├── 选 2 条种子                            # trajopt_num_seeds
-├── 关节空间直线铺成 16 点 B 样条           # 内部再插 trajopt_interpolation_steps=2
-├── L-BFGS 50 步                           # 末端误差、平滑、球体对点云网格的碰撞
-│   └── keep_tool_z_vertical               # 携物运动的中间姿态偏好工具 Z 轴竖直
-├── 终点再做一次 FCL
-└── 按 interpolation_dt 采样，再按 velocity_scale 拉长时间
-    └── 失败且图搜索是 rrt                 # 第 2、3 次才允许双向 RRT，给样条换初值
-```
+1. 位姿目标先做 IK 和终点检查。没有合格候选时，按请求预算重试 IK。
+2. 使用首个合格目标，先检查双向 PRM 起终点之间的关节空间边。边通过稠密碰撞检查后生成单边 C2 轨迹，并做完整验收。受阻或未通过时再分轮采样、筛查连接边和候选路径。单臂导出可包含两个工具坐标系，只有活动臂的七个关节参与搜索。
+3. 优先验收 C2 轨迹。若未通过，用 PRM 路径作为 TrajOpt 精修种子，仍未通过则逐段停稳并验收原折线。每条候选都要通过动力学、GPU 和 FCL 验收。
+4. 候选全部失败时返回该轮错误。接触规划仍可按原策略调整预接近距离。默认模式不调用独立 TrajOpt、通用直线走廊、RRT 或传统单向路网。
 
-结束段的目标已经是关节角，跳过逆解，直接从当前关节优化到目标关节。单臂抓取、抬升、放置和撤退使用笛卡尔插补，检查关节限位、动态限位、直线、姿态和连续性，跳过碰撞查询。预抓取、预放置及其他非接触段继续检查碰撞。
+抓取下探、抬升、放置下探和撤退保留各自的直线约束。单臂跨段拼接按关节位置余量限制过渡速度，受限侧保留原窗口时长。若拼接无法通过整轨验收，则逐段停稳后重新验收。叠加夹爪动作时，按实际 ROS 纳秒时间采样，避免在臂轨迹节点旁切出极短插值段。夹爪到位时刻最多顺延 0.4 毫秒，手臂原节点和总时长保持不变。
 
-`attempts=1` 且 `graph_ms=0` 表示第一次优化已经通过，没有调用 RRT。启动时的 `warmup_iterations` 是空跑，和这里的尝试次数无关。
+日志的 `PRM-edge-C2` 表示根节点直连，`PRM-C2` 表示经中间节点平滑。`BiPRM PASS` 表示路网候选已验收，完整任务还需通过拼接和接触段检查。启动预热不计入规划请求。旧策略只在显式选择时使用。
 
-单独抓取或放置通常分成两块，组合抓放可分成三块。后续块会续接已提交的轨迹。启用执行时，抓放 Action 等控制器结果后结束，整任务超时包括排队、规划和执行等待。任务失败、超时或取消时，节点会请求取消仍在执行的控制器目标。同步 GPU 求解返回后才能响应中断。
+单臂抓取或放置通常分成两块。后续块会续接已提交的轨迹。启用执行时，抓放 Action 等控制器结果后结束，整任务超时包括排队、规划和执行等待。任务失败、超时或取消时，节点会请求取消仍在执行的控制器目标。同步 GPU 求解返回后才能响应中断。
 
 ```text
 /pick
@@ -238,7 +227,7 @@ ros2 service call /confirm_held_object_left std_srvs/srv/SetBool '{data: false}'
 ```
 
 右臂使用 `/confirm_held_object_right`。服务的 `true` 只检查该侧是否已有登记。
-联合 `/pick_place` 在同一任务内管理工件。
+单臂抓取和放置分别调用 `/pick` 和 `/place`。保留 `PickPlace` 消息类型，节点不提供 `/pick_place` Action。
 
 ### 持物登记保存
 
@@ -272,7 +261,8 @@ ros2 service call /confirm_held_object_left std_srvs/srv/SetBool '{data: false}'
 ├── <pointcloud_topic>                     # 默认 /all_points；TF 到 base_frame
 ├── /plan_joint_goal  /plan_pose_goal      # 服务
 ├── /compute_ik
-├── /pick  /place  /pick_place  /follow_mpc # Action
+├── /pick  /dual_pick  /place  /dual_place  # 取放 Action
+├── /open_lever  /close_lever  /follow_mpc # 其他 Action
 └── /curobo/target                         # MpcTarget，MPC 期间
 
 输出

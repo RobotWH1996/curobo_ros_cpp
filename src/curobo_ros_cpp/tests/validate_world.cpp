@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -122,6 +123,62 @@ int main() {
     if (!sequential || !parallel || parallel->sample_index != 17 ||
         sequential->message() != parallel->collision.message())
       throw std::runtime_error("parallel FCL differed from serial payload validation");
+    // 同槽先遇到本体、再遇到环境，应保留第一个环境点；保护标签与普通点独立。
+    const double vertices[] = {.25, -1., 0., .25, 1., 0., .25, 0., 2.};
+    const int32_t faces[] = {0, 1, 2};
+    std::ofstream(fixture.directory() + "/vertices", std::ios::binary)
+        .write(reinterpret_cast<const char *>(vertices), sizeof(vertices));
+    std::ofstream(fixture.directory() + "/faces", std::ios::binary)
+        .write(reinterpret_cast<const char *>(faces), sizeof(faces));
+    fixture.write("geometry.yaml",
+                  "meshes: [{link: left, watertight: false, vertices: vertices, faces: faces, "
+                  "vertex_count: 3, face_count: 1}]\n");
+    RobotModel surface(pair_urdf, robot, pair_profile, fixture.directory(), fixture.directory());
+    sensor_msgs::msg::PointCloud2 cloud;
+    using Field = sensor_msgs::msg::PointField;
+    for (const std::string name : {"x", "y", "z", "label"}) {
+      Field field;
+      field.name = name;
+      field.datatype = name == "label" ? Field::UINT8 : Field::FLOAT32;
+      field.count = 1;
+      field.offset = 4 * cloud.fields.size();
+      cloud.fields.push_back(field);
+    }
+    cloud.height = 1;
+    cloud.width = 6;
+    cloud.point_step = 16;
+    cloud.row_step = cloud.width * cloud.point_step;
+    cloud.data.resize(cloud.row_step);
+    const Point first(.25f, 0, .5f), env(.45f, 0, .5f), other(.6f, 0, .5f), self(.25f, -.1f, .5f);
+    const std::vector<Point> raw{first, env, other, first, self, self};
+    for (size_t i = 0; i < raw.size(); ++i)
+      std::memcpy(cloud.data.data() + 16 * i, raw[i].data(), 3 * sizeof(float));
+    cloud.data[3 * 16 + 12] = 1;
+    PointCloudSettings settings;
+    settings.pitch = 1.;
+    const auto filtered = prepare_cloud(cloud, Transform::Identity(), settings, surface,
+                                        {{"slide", 0.}}, "left_arm");
+    if (filtered.mesh_filter_timed_out || filtered.points != std::vector<Point>{env, first} ||
+        filtered.removed != std::vector<Point>{self})
+      throw std::runtime_error("incorrect environment, protected or self-only voxel representative");
+    settings.max_points = 2;
+    const auto limited = prepare_cloud(cloud, Transform::Identity(), settings, surface,
+                                       {{"slide", 0.}}, "left_arm");
+    if (limited.points != filtered.points || limited.removed != filtered.removed)
+      throw std::runtime_error("self-only voxel consumed environment quota");
+    std::vector<Eigen::Vector3d> centers;
+    voxel_mesh(raw, .02, &centers);
+    if (centers != voxel_centers(raw, .02)) throw std::runtime_error("voxel centers differ");
+    voxel_mesh({}, .02, &centers);
+    if (!centers.empty()) throw std::runtime_error("stale voxel centers");
+    // 三个共线的网格顶点不能构成表面，不能把附近的环境点滤掉。
+    const double line[] = {.25, 0., .5, .25, .01, .5, .25, .02, .5};
+    std::ofstream(fixture.directory() + "/vertices", std::ios::binary)
+        .write(reinterpret_cast<const char *>(line), sizeof(line));
+    RobotModel degenerate(pair_urdf, robot, pair_profile, fixture.directory(), fixture.directory());
+    bool timeout = false;
+    if (degenerate.self_mask({first}, {{"slide", 0.}}, "left_arm", .05, 0., timeout).at(0))
+      throw std::runtime_error("zero area face erased environment point");
     std::cout << "World rebuild failure, recovery and occupancy reuse validation passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

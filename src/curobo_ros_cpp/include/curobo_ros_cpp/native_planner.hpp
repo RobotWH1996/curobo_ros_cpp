@@ -70,7 +70,29 @@ class DeviceArray {
 
 // ROS 参数映射到求解器的配置。控制点数与内部插值密度须匹配已导出的产物。
 // dt 为对外轨迹的采样步长，mpc_optimization_dt 为相邻 MPC 控制点的时间间隔。
+struct PrmOptions {
+  std::vector<int64_t> stages = {2048};
+  double asymmetric_ratio = 0.0;
+  int max_edges = 16384;
+  int per_goal = 384;
+  int batch = 1024;
+  int trials = 60;
+  int validations = 3;
+  int candidates = 4;
+  int neighbors = 24;
+  double edge_step = 0.004;
+  double probe_step = 0.25;
+  bool refine = true;
+  bool trajopt_first = false;
+  int refine_iters = 25;
+  bool rrt_rescue = false;
+  std::vector<double> weights = {0.35, 0.25, 0.15, 0.15, 0.10};
+};
+
 struct PlannerSettings {
+  void validate_graph() const;
+  int refinement_rounds() const;
+  PrmOptions prm;
   int seeds = 2;                      // 轨迹优化并行种子数
   int ik_seeds = 32;                  // 逆解种子数
   int iterations = 50;                // 每轮 L-BFGS 步数，须为 25 的倍数
@@ -89,7 +111,7 @@ struct PlannerSettings {
   bool mpc_run_ik = false;            // MPC 每拍是否先跑逆解
   bool cuda_graph = true;             // 捕获 CUDA graph。关闭后每次都重新发射内核
   bool vertical = true;               // 工具竖直偏好
-  std::string graph = "rrt";          // 图搜索后端：rrt 或 prm
+  std::string graph = "biprm";  // 双向 PRM 直接搜索，TrajOpt 仅用于候选精修
   double dt = .02;                    // 输出轨迹的时间间隔，秒
   double velocity_scale = .5;         // 速度上限的使用比例，范围 (0, 1]
   double position_tolerance = .005;   // 位置成功阈值，米
@@ -244,6 +266,7 @@ class NativePlanner {
                               const std::vector<ContactPath> &paths);
   // 一个规划组的运行时。定义在私有头文件里，供规划器各实现文件共享。
   struct Group;
+  struct Roadmap;  // 单次图搜索的上下文，生命周期仅覆盖 plan_prm。
   // 从 artifacts/<group>/opt 或 mpc/<knots> 加载求解器、逆解和缓冲。
   std::unique_ptr<Group> create_group(const std::string &group, int knots, bool mpc);
   // 取出已加载的组。没有则创建。mpc 选择 OPT 缓存还是 MPC 缓存。
@@ -266,17 +289,13 @@ class NativePlanner {
                                 bool collision_checked) const;
   // 从 GPU 轨迹缓冲读回 ROS 轨迹。scaled 为真时按 velocity_scale 拉长时间。
   Trajectory output(Group &group, bool scaled);
-  // 一批关节样本的 GPU 碰撞和限位检查，全部通过才返回真。
-  bool gpu_valid(Group &group, const std::vector<std::vector<float>> &samples,
-                 size_t *first_violation = nullptr, bool environment = true);
-  // 批量检查 PRM 静止状态，返回与输入顺序相同的违规标志，0 表示通过。
-  std::vector<uint8_t> configuration_violations(
-      Group &group, const std::vector<std::vector<float>> &samples);
   std::string configuration_failure_detail(Group &group, const JointMap &state,
                                            const std::vector<float> &position);
-  // 轨迹优化失败时用 PRM 找一条关节路径，再交给优化器。
-  PlanResult plan_prm(Group &group, const JointMap &state, const std::vector<float> &target,
-                      bool mesh_along_path);
+  // 轨迹优化失败时用 RRT 路径回收 / 稠密笛卡尔走廊 / 增强 PRM 找一条关节路径并验证。
+  PlanResult plan_prm(
+      Group &group, const JointMap &state, const std::vector<float> &target,
+      bool mesh_along_path,
+      const std::vector<std::vector<std::vector<float>>> &salvaged_rrt_paths = {});
 
   RobotModel &robot_;    // 名义模型和 FCL，不拥有
   std::string artifacts_;  // AOT 产物根目录，按规划组、求解角色和控制点数索引

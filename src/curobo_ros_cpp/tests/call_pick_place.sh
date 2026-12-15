@@ -4,21 +4,19 @@ set -eo pipefail
 
 usage() {
     cat <<'EOF'
-用法：./src/curobo_ros_cpp/tests/call_pick_place.sh pick|place|pick_place [客户端参数]
+用法：./src/curobo_ros_cpp/tests/call_pick_place.sh pick|place [客户端参数]
 
 示例：
   ./src/curobo_ros_cpp/tests/call_pick_place.sh pick --label 5
   ./src/curobo_ros_cpp/tests/call_pick_place.sh pick --label 5 --dry-run
   ./src/curobo_ros_cpp/tests/call_pick_place.sh pick --label 11 --track-id 2 --dry-run
   ./src/curobo_ros_cpp/tests/call_pick_place.sh place --output /tmp/place_result.json
-  ./src/curobo_ros_cpp/tests/call_pick_place.sh pick_place --output /tmp/pick_place_result.json
-  ./src/curobo_ros_cpp/tests/call_pick_place.sh pick_place --goal-file /path/to/my_goal.yaml
 
 默认配置：src/curobo_ros_cpp/config/pick_place.yaml
 一份配置包含 pick/place；调用单个接口时自动提取对应任务。
-pick / pick_place 只从感知话题覆盖抓取 tool_pose，预抓取、抬升、工件尺寸和夹爪仍用该文件。
+pick 只从感知话题覆盖抓取 tool_pose，预抓取、抬升、工件尺寸和夹爪仍用该文件。
 也支持独立请求格式 {task: ..., timeout: ...}，JSON/YAML 均可。
-默认 pick/pick_place 从 /obj_poses 读取本次目标的位置和姿态，默认 label=11（ROD），
+默认 pick 从 /obj_poses 读取本次目标的位置和姿态，默认 label=11（ROD），
 可用 --label、--track-id、--topic 选择目标；未指定 ID 时选最高置信度。
 tool_pose.header.frame_id 和时间戳直接取感知消息，位置和姿态保留在该坐标系。
 规划节点负责通过 TF 转到规划坐标系；相对位姿继续相对 tool_pose。
@@ -36,7 +34,7 @@ EOF
 }
 
 case "${1:-}" in
-    pick|place|pick_place) action="$1"; shift ;;
+    pick|place) action="$1"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac

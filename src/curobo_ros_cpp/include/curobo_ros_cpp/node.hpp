@@ -7,7 +7,6 @@
 #include <curobo_ros_interfaces/action/dual_place.hpp>
 #include <curobo_ros_interfaces/action/follow_mpc.hpp>
 #include <curobo_ros_interfaces/action/pick.hpp>
-#include <curobo_ros_interfaces/action/pick_place.hpp>
 #include <curobo_ros_interfaces/action/place.hpp>
 #include <curobo_ros_interfaces/msg/mpc_plan.hpp>
 #include <curobo_ros_interfaces/msg/trajectory_block.hpp>
@@ -122,7 +121,7 @@ class PlanningNode : public rclcpp::Node {
                            const std::map<std::string, Transform> &targets);
   // 删除左右臂和 curobo_mpc 上一次留下的末端线。
   void clear_path_markers();
-  // 执行抓取、放置或组合任务。至少提供 pick 或 place 其中一个。
+  // 执行单臂抓取或放置。pick 和 place 必须且只能提供一个。
   // timeout 是整任务预算，单位秒。started 使用单调时钟，并可包含进入求解器前的排队时间。
   // cancelled 查询取消状态，feedback 接收阶段与状态信息。启用执行时等待控制器结果。
   TaskResult manipulate(
@@ -141,6 +140,10 @@ class PlanningNode : public rclcpp::Node {
   std::mutex parameter_mutex_;             // 保护参数的延迟声明
 
  private:
+  void register_topics(const std::string &id);
+  void register_services();
+  void register_actions();
+
   TaskResult move_lever(
       const interfaces::action::CloseLever::Goal &goal, const std::string &task_id,
       const std::function<bool()> &stopped,
@@ -184,7 +187,7 @@ class PlanningNode : public rclcpp::Node {
   // 注册 Action server。接受目标后由 worker_ 按整任务预算执行并统一捕获异常。
   template <class Action>
   void add_action(const std::string &name);
-  // 运行抓取、放置或组合任务，返回结果。调用方在放开规划锁之后再结束 Action。
+  // 运行抓取、放置或扳手任务，返回结果。调用方在放开规划锁之后再结束 Action。
   template <class Action>
   std::shared_ptr<typename Action::Result> run_action(
       std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> handle, double timeout,

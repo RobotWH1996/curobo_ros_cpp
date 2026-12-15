@@ -50,7 +50,8 @@ PreparedCloud prepare_cloud(const sensor_msgs::msg::PointCloud2 &message, const 
                             const JointMap &joints, const std::string &group);
 // 将基座系点离散为 pitch 大小的占用体素，输出占用与空体素交界处的三角面。
 // 相邻占用格共享顶点。无点时返回空网格。
-curobo::robot::Mesh voxel_mesh(const std::vector<Point> &points, double pitch);
+curobo::robot::Mesh voxel_mesh(const std::vector<Point> &points, double pitch,
+                               std::vector<Eigen::Vector3d> *centers = nullptr);
 // 返回与 voxel_mesh 对应的去重占用体素中心，用于 FCL 盒子树碰撞检查。
 std::vector<Eigen::Vector3d> voxel_centers(const std::vector<Point> &points, double pitch);
 // 原点和占据格都相同时，两个点集生成相同的网格和碰撞盒。

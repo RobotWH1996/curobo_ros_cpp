@@ -112,8 +112,16 @@ class RobotModel {
   std::vector<bool> self_mask(const std::vector<Point> &points, const JointMap &state,
                               const std::string &group, double padding, double budget_ms,
                               bool &timed_out) const;
+  // 仅用于选择体素代表点。slots 按体素和保护标签分组，同槽首个环境点之后的
+  // 掩码不再计算，保留为假。需要逐点分类时请调用 self_mask。
+  std::vector<bool> self_mask_for_voxels(
+      const std::vector<Point> &points, const JointMap &state, const std::string &group,
+      double padding, double budget_ms, bool &timed_out, const std::vector<size_t> &slots,
+      const std::vector<bool> &protected_points = {}) const;
   std::vector<bool> self_sphere_mask(const std::vector<Point> &points, const JointMap &state,
-                                     const std::string &group) const;
+                                     const std::string &group,
+                                     const std::vector<size_t> &slots = {},
+                                     const std::vector<bool> &protected_points = {}) const;
   // 保存基座系三角网格，第一次 CPU 环境碰撞查询时构建 FCL 碰撞树。
   void set_environment(std::vector<Eigen::Vector3d> vertices,
                        std::vector<fcl::Triangle> faces);

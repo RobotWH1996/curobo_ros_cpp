@@ -23,6 +23,43 @@ Eigen::VectorXd eigen(const std::vector<float> &values) {
 }
 }  // namespace
 
+void PlannerSettings::validate_graph() const {
+  if (graph == "biprm" && prm.rrt_rescue)
+    throw std::invalid_argument("biprm requires prm_rrt_rescue=false");
+  if (graph != "biprm" && graph != "rrt" && graph != "prm" && graph != "prm_first" && graph != "opt_biprm")
+    throw std::invalid_argument("unknown trajopt_graph_planner: " + graph);
+  int64_t previous = 0;
+  for (auto size : prm.stages) {
+    if (size <= previous || size > 8192)
+      throw std::invalid_argument("prm_stages must increase within [1,8192]");
+    previous = size;
+  }
+  double weight_sum = 0.;
+  for (double w : prm.weights) {
+    if (!std::isfinite(w) || w < 0.) throw std::invalid_argument("invalid prm_weights");
+    weight_sum += w;
+  }
+  if (prm.stages.empty() || prm.stages.size() > 8 ||
+      !(prm.asymmetric_ratio >= 0. && prm.asymmetric_ratio <= 1.) ||
+      !(prm.edge_step >= 0.001 && prm.edge_step <= 0.004) ||
+      !(prm.probe_step >= 0.02 && prm.probe_step <= 1.) ||
+      prm.weights.size() != 5 || !std::isfinite(weight_sum) || weight_sum <= 0. ||
+      prm.max_edges < 1 || prm.max_edges > 65536 || prm.per_goal < 1 || prm.per_goal > 8192 ||
+      prm.batch < 1 || prm.batch > 4096 || prm.neighbors < 1 || prm.neighbors > 128 ||
+      prm.trials < 1 || prm.trials > 512 || prm.validations < 1 || prm.validations > 16 ||
+      prm.refine_iters < 1 || prm.refine_iters > 1000 || prm.candidates < 1 || prm.candidates > 16)
+    throw std::invalid_argument("invalid PRM budget, resolution or score parameters");
+}
+
+// Runtime 使用检查周期为单位。覆盖指定步数，不整除且会超过全局预算时用全局上限。
+int PlannerSettings::refinement_rounds() const {
+  if (iterations < 1 || prm.refine_iters < 1) throw std::invalid_argument("invalid iteration budget");
+  const int interval = initial_check_interval > 0
+                           ? std::min(initial_check_interval, iterations) : iterations;
+  const int rounds = 1 + (std::min(prm.refine_iters, iterations) - 1) / interval;
+  return rounds > iterations / interval ? -1 : rounds;
+}
+
 // 只创建空的 GPU 场景。规划组等到真正用到时再加载。
 NativePlanner::NativePlanner(RobotModel &robot, std::string artifacts,
                              PlannerSettings configuration)
@@ -34,6 +71,7 @@ NativePlanner::NativePlanner(RobotModel &robot, std::string artifacts,
     throw std::invalid_argument("interpolation_dt must be a positive, finite CUDA float");
   if (settings.iterations <= 0)
     throw std::invalid_argument("trajopt_num_iters must be positive");
+  settings.validate_graph();
   check_cuda(cudaSetDevice(0));
   curobo::robot::SceneConfig scene;
   scene.max_cuboids = 32;
@@ -189,6 +227,8 @@ std::unique_ptr<NativePlanner::Group> NativePlanner::create_group(const std::str
   group->start.resize(group->dof);
   group->goal.resize(group->dof);
   group->seed_goals.resize(group->seeds * group->dof);
+  if (!mpc_mode)
+    group->seeded_paths.resize(size_t(group->seeds) * group->horizon * group->dof);
   group->ik_goals.resize(Group::kIkBatchCapacity * group->tools * 3);
   group->ik_quaternions.resize(Group::kIkBatchCapacity * group->tools * 4);
   group->ik_current.resize(group->dof);
@@ -214,15 +254,16 @@ std::unique_ptr<NativePlanner::Group> NativePlanner::create_group(const std::str
   group->fk_position.resize(group->tools * 3);
   group->fk_quaternion.resize(group->tools * 4);
   group->fk_jacobian.resize(group->tools * 6 * group->dof);
-  group->validate_position.resize(group->seeds * outputs);
+  // OPT 每次最多检查 capacity 个构型，只有 MPC 需要多种子动力学缓冲。
+  group->validate_position.resize(mpc_mode ? group->seeds * outputs : outputs);
   group->configuration_feasible.resize(group->capacity);
-  group->validate_velocity.resize(group->seeds * outputs);
-  group->validate_acceleration.resize(group->seeds * outputs);
-  group->validate_jerk.resize(group->seeds * outputs);
-  group->mpc_velocity.resize(group->dof);
-  group->mpc_acceleration.resize(group->dof);
-  group->mpc_jerk.resize(group->dof);
   if (mpc_mode) {
+    group->validate_velocity.resize(group->seeds * outputs);
+    group->validate_acceleration.resize(group->seeds * outputs);
+    group->validate_jerk.resize(group->seeds * outputs);
+    group->mpc_velocity.resize(group->dof);
+    group->mpc_acceleration.resize(group->dof);
+    group->mpc_jerk.resize(group->dof);
     curobo::robot::MpcConfig mpc;
     mpc.iterations = settings.mpc_iterations;
     mpc.trajectory_dt = settings.mpc_optimization_dt / group->interpolation_steps;

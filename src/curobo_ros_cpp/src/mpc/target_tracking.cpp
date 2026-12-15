@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// 处理跟随 Action，检查输入新鲜度并协调规划周期和轨迹交接。
+// FollowMpc 的控制周期、输入检查、恢复处理和轨迹交接。
+#include "tracking_guidance.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -7,7 +8,9 @@
 #include <Eigen/Cholesky>
 #include "curobo_ros_cpp/mpc_detour.hpp"
 #include "curobo_ros_cpp/node.hpp"
+
 namespace curobo_ros_cpp {
+
 namespace {
 constexpr double kTargetPositionJump = .08;  // m
 constexpr double kTargetRotationJump = .30;  // rad
@@ -38,10 +41,6 @@ std::vector<double> route_goal(const Trajectory &route, size_t &cursor,
   return route.points[lookahead].positions;
 }
 
-double rotation_distance(const Transform &a, const Transform &b) {
-  return Eigen::Quaterniond(a.linear()).angularDistance(Eigen::Quaterniond(b.linear()));
-}
-
 bool target_changed(const geometry_msgs::msg::PoseStamped &a,
                     const geometry_msgs::msg::PoseStamped &b) {
   if (a.header.frame_id != b.header.frame_id) return true;
@@ -49,7 +48,7 @@ bool target_changed(const geometry_msgs::msg::PoseStamped &a,
     const auto first = transform(a.pose);
     const auto second = transform(b.pose);
     return (first.translation() - second.translation()).norm() >= kTargetPositionJump ||
-           rotation_distance(first, second) >= kTargetRotationJump;
+           guidance::rotation_distance(first, second) >= kTargetRotationJump;
   } catch (const std::exception &) {
     return true;
   }
@@ -85,142 +84,6 @@ Trajectory stop_trajectory(const std::vector<std::string> &names,
   return trajectory;
 }
 
-Eigen::Vector3d inward(const Eigen::Vector3d &start, const Eigen::Vector3d &goal) {
-  const Eigen::Vector3d lateral = Eigen::Vector3d::UnitZ().cross(goal - start);
-  if (lateral.norm() < 1e-6) return Eigen::Vector3d::Zero();
-  return (lateral.dot(start) > 0. ? -1. : 1.) * lateral.normalized();
-}
-
-PlanResult compact_detour(NativePlanner &planner, const RobotModel &robot,
-                          const std::string &group, const JointMap &start_state,
-                          const std::map<std::string, Transform> &targets, double pitch,
-                          double execution_scale, Clock::time_point deadline,
-                          bool allow_fixed_offset) {
-  PlanResult result;
-  if (targets.size() != 1) return result;
-  const auto &[tool, goal] = *targets.begin();
-  const auto poses = robot.forward(start_state);
-  const auto &start = poses.at(tool);
-  const Eigen::Vector3d delta = goal.translation() - start.translation();
-  if (delta.head<2>().norm() < 4. * pitch || std::abs(delta.z()) > 2. * pitch) return result;
-  const Eigen::Vector3d offset = 2. * pitch * inward(start.translation(), goal.translation()) +
-                                 4. * pitch * Eigen::Vector3d::UnitZ();
-  const std::array<Eigen::Vector3d, 2> fixed_points{start.translation() + offset,
-                                                   goal.translation() + offset};
-  const double dynamics_scale = std::min(planner.settings.velocity_scale, execution_scale);
-  const auto plan_route = [&](const std::array<Eigen::Vector3d, 2> &points) {
-    PlanResult route;
-    auto first = start;
-    auto second = goal;
-    first.translation() = points[0];
-    second.translation() = points[1];
-    auto current = start_state;
-    std::vector<Trajectory> parts;
-    for (const auto &pose : {first, second, goal}) {
-      if (Clock::now() >= deadline) {
-        route.message = "MPC compact detour ran out of stationary planning time";
-        return route;
-      }
-      auto part = planner.plan_pose(group, current, {{tool, pose}}, 1);
-      if (!part.success) return part;
-      for (size_t i = 0; i < part.trajectory.joint_names.size(); ++i)
-        current[part.trajectory.joint_names[i]] = part.trajectory.points.back().positions[i];
-      parts.push_back(std::move(part.trajectory));
-    }
-    try {
-      route.trajectory = blend_trajectories(parts, parts.front().joint_names,
-          planner.dynamic_limits(group, dynamics_scale), {false, false, false}).trajectory;
-      planner.validate(group, start_state, route.trajectory, true, dynamics_scale);
-      route.success = true;
-    } catch (const std::runtime_error &error) {
-      route.message = error.what();
-    }
-    return route;
-  };
-  if (planner.payloads().empty() && rotation_distance(start, goal) <= .10) {
-    const auto points = suggest_mpc_detour(start.translation(), goal.translation(),
-        robot.gripper_spheres(group, poses), planner.world_points(), pitch,
-        planner.settings.mpc_collision_activation_distance);
-    if (points) {
-      const bool fixed = (*points)[0].isApprox(fixed_points[0]) &&
-                         (*points)[1].isApprox(fixed_points[1]);
-      const auto started = Clock::now();
-      result = plan_route(*points);
-      if (result.success) {
-        result.message = fixed ? "fixed-offset compact detour" : "scene-guided compact detour";
-        return result;
-      }
-      if (fixed || !allow_fixed_offset || Clock::now() + (Clock::now() - started) >= deadline)
-        return result;
-    }
-  }
-  if (!allow_fixed_offset) return result;
-  auto fixed = plan_route(fixed_points);
-  if (fixed.success) fixed.message = "fixed-offset compact detour";
-  return fixed;
-}
-
-std::map<std::string, Transform> intermediate_targets(
-    const std::map<std::string, Transform> &starts,
-    const std::map<std::string, Transform> &targets, double scale) {
-  auto waypoints = targets;
-  for (auto &[tool, pose] : waypoints) {
-    const auto &start = starts.at(tool);
-    const double distance = (pose.translation() - start.translation()).norm();
-    const double angle = rotation_distance(start, pose);
-    const double fraction =
-        scale / std::max({1., distance / .24, angle / .65});
-    pose.translation() = start.translation() + fraction * (pose.translation() - start.translation());
-    pose.linear() = Eigen::Quaterniond(start.linear())
-                        .slerp(fraction, Eigen::Quaterniond(pose.linear())).toRotationMatrix();
-  }
-  return waypoints;
-}
-
-bool moving_away(const RobotModel &robot, JointMap state, const Trajectory &trajectory,
-                 double handoff_time, const std::map<std::string, Transform> &targets) {
-  const auto start = robot.forward(state);
-  const double end = seconds(trajectory.points.back().time_from_start);
-  const auto next = sample_trajectory(trajectory, std::min(end, handoff_time + .18));
-  for (size_t j = 0; j < trajectory.joint_names.size(); ++j)
-    state[trajectory.joint_names[j]] = next.position[j];
-  const auto poses = robot.forward(state);
-  for (const auto &[tool, goal] : targets) {
-    const double position_change = (poses.at(tool).translation() - goal.translation()).norm() -
-                                   (start.at(tool).translation() - goal.translation()).norm();
-    const double rotation_change = rotation_distance(poses.at(tool), goal) -
-                                   rotation_distance(start.at(tool), goal);
-    if (position_change > .005 || (position_change >= -.003 && rotation_change > .045))
-      return true;
-  }
-  return false;
-}
-
-bool advances_toward_target(const RobotModel &robot, JointMap state, const Trajectory &trajectory,
-                            const std::map<std::string, Transform> &targets) {
-  const auto start = robot.forward(state);
-  constexpr double kAllowedBacktrack = .023;  // m
-  constexpr double kRotationWeight = .08;      // m/rad
-  const auto end = seconds(trajectory.points.back().time_from_start);
-  const double lookahead = std::min(end, .85);
-  bool advances = false;
-  for (int step = 1; step <= 5; ++step) {
-    const auto sample = sample_trajectory(trajectory, lookahead * step / 5.);
-    for (size_t j = 0; j < trajectory.joint_names.size(); ++j)
-      state[trajectory.joint_names[j]] = sample.position[j];
-    const auto poses = robot.forward(state);
-    for (const auto &[tool, goal] : targets) {
-      const double initial_distance = (start.at(tool).translation() - goal.translation()).norm();
-      const double distance = (poses.at(tool).translation() - goal.translation()).norm();
-      if (distance > initial_distance + kAllowedBacktrack) return false;
-      const double gain = initial_distance - distance +
-          kRotationWeight * (rotation_distance(start.at(tool), goal) -
-                             rotation_distance(poses.at(tool), goal));
-      if (step == 5 && gain > .001) advances = true;
-    }
-  }
-  return advances;
-}
 }  // namespace
 
 // 按控制周期读取目标并推进 MPC。取消或超时后停止下发。
@@ -439,7 +302,7 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
             continue;
           if (last != logged_targets.end() &&
               ((pose.translation() - last->second.translation()).norm() >= kTargetPositionJump ||
-               rotation_distance(pose, last->second) >= kTargetRotationJump)) {
+               guidance::rotation_distance(pose, last->second) >= kTargetRotationJump)) {
             brake_pending = !reset && !accepted.points.empty() && !brake_end;
             checking_direction = true;
             initialize_next_seed = true;
@@ -618,7 +481,7 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
                 const auto jac = planner->jacobian(group, before, {tool});
                 Eigen::VectorXd twist = Eigen::VectorXd::Zero(6);
                 const double pitch = cloud_settings_.pitch;
-                twist.head<3>() = pitch * inward(pose.translation(), goal.translation()) +
+                twist.head<3>() = pitch * guidance::inward(pose.translation(), goal.translation()) +
                                   3. * pitch * Eigen::Vector3d::UnitZ();
                 const Eigen::MatrixXd regularized = jac * jac.transpose() +
                     .0025 * Eigen::MatrixXd::Identity(6, 6);
@@ -651,7 +514,7 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
         } else if (brake_pending && continuing &&
             (handoff.velocity.cwiseAbs().maxCoeff() > .025 ||
              handoff.acceleration.cwiseAbs().maxCoeff() > .12) &&
-            moving_away(*robot, handoff_joints, accepted, handoff_time, targets)) {
+            guidance::moving_away(*robot, handoff_joints, accepted, handoff_time, targets)) {
           // 优先下发通过当前动态和碰撞检查的最短制动段。
           for (const double stop_time : {.30, .36, .40, .45, .50, .60, .70, .95}) {
             auto trajectory = stop_trajectory(names, handoff, stop_time);
@@ -697,7 +560,7 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
                                        (now() - accepted_origin).seconds() - kRestartReserve;
               const auto deadline = graph_start + std::chrono::duration_cast<Clock::duration>(
                   std::chrono::duration<double>(remaining));
-              route = compact_detour(*planner, *robot, group, handoff_joints, targets,
+              route = guidance::compact_detour(*planner, *robot, group, handoff_joints, targets,
                                      cloud_settings_.pitch, execution_scale, deadline, obstacle_replan);
             }
             const bool compact = route.success;
@@ -774,7 +637,7 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
                 std::all_of(targets.begin(), targets.end(), [&](const auto &item) {
                   const auto &pose = handoff_poses.at(item.first);
                   return (pose.translation() - item.second.translation()).norm() < .035 &&
-                         rotation_distance(pose, item.second) < .18;
+                         guidance::rotation_distance(pose, item.second) < .18;
                 })) {
               checking_direction = false;
               guide_scale = 0.;
@@ -783,7 +646,7 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
             }
 
             const bool guided = checking_direction && guide_scale > 0.;
-            const auto solve_targets = guided ? intermediate_targets(handoff_poses, targets, guide_scale)
+            const auto solve_targets = guided ? guidance::intermediate_targets(handoff_poses, targets, guide_scale)
                                               : targets;
             if (!following_detour && track_joint_goal && (needs_goal_seed || guided ||
                                      (goal_joints.empty() && reseed_after_failure))) {
@@ -813,7 +676,7 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
             if (following_detour && proposal.success)
               proposal.message = "MPC graph-guided";
             const bool wrong_direction = !following_detour && checking_direction && proposal.success &&
-                !advances_toward_target(*robot, handoff_joints, proposal.trajectory, targets);
+                !guidance::advances_toward_target(*robot, handoff_joints, proposal.trajectory, targets);
             if (wrong_direction) {
               proposal.success = false;
               proposal.message = "MPC retarget: predicted motion moves away or makes no progress";
@@ -1051,4 +914,5 @@ std::shared_ptr<interfaces::action::FollowMpc::Result> PlanningNode::follow_mpc(
   if (!rclcpp::ok()) return nullptr;
   return result;
 }
+
 }  // namespace curobo_ros_cpp

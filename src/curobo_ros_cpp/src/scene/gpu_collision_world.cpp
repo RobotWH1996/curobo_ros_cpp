@@ -3,6 +3,7 @@
 #include "curobo_ros_cpp/detail/native_planner_group.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace curobo_ros_cpp {
 namespace {
@@ -173,8 +174,7 @@ void NativePlanner::rebuild_world(WorldState candidate) {
     grid.voxel_size = candidate.pitch;
     grid.esdf = point_esdf(candidate.points, candidate.center, candidate.dimensions, candidate.pitch);
   } else if (has_points) {
-    mesh = voxel_mesh(candidate.points, candidate.pitch);
-    fcl_voxels = voxel_centers(candidate.points, candidate.pitch);
+    mesh = voxel_mesh(candidate.points, candidate.pitch, &fcl_voxels);
   }
   // All geometry and capacity checks precede mutation of the active GPU scene.
   scene_->clear();
@@ -235,14 +235,54 @@ void NativePlanner::set_payloads(const Payloads &payloads) {
         attachment.object_in_link.quaternion = {
             static_cast<float>(q.w()), static_cast<float>(q.x()), static_cast<float>(q.y()),
             static_cast<float>(q.z())};
-        const auto cell = payload.size / 3.;
-        const float radius = cell.norm() * .5 + .001;
-        for (int x = 0; x < 3; ++x)
-          for (int y = 0; y < 3; ++y)
-            for (int z = 0; z < 3; ++z)
+        const int cap = std::max(1, group.planner->attachment_sphere_capacity(attachment.link_name));
+        // Aspect-ratio-aware face-inscribed sphere packing:
+        // Avoids inflating thin plates by 2x+ vertically (unlike fixed 3x3x3) while tightly covering
+        // all 6 faces (+2mm safety padding) and interior within the preallocated GPU sphere budget.
+        const Eigen::Vector3d sz = payload.size.cwiseMax(1e-3);
+        const double d_min = sz.minCoeff();
+        const double d_max = sz.maxCoeff();
+        const double r_base = std::min(0.5 * d_min, 0.5 * d_max / 2.5) + 0.002;
+        const Eigen::Vector3d c_max(
+            std::max(0.0, 0.5 * sz.x() - r_base),
+            std::max(0.0, 0.5 * sz.y() - r_base),
+            std::max(0.0, 0.5 * sz.z() - r_base));
+        int best_nx = 1, best_ny = 1, best_nz = 1;
+        double best_r = std::numeric_limits<double>::infinity();
+        double best_gap = std::numeric_limits<double>::infinity();
+        for (int nx = 1; nx <= cap; ++nx) {
+          if (c_max.x() < 1e-4 && nx > 1) break;
+          for (int ny = 1; ny <= cap / nx; ++ny) {
+            if (c_max.y() < 1e-4 && ny > 1) break;
+            for (int nz = 1; nz <= cap / (nx * ny); ++nz) {
+              if (c_max.z() < 1e-4 && nz > 1) break;
+              const double hx = (nx > 1) ? (c_max.x() / (nx - 1)) : c_max.x();
+              const double hy = (ny > 1) ? (c_max.y() / (ny - 1)) : c_max.y();
+              const double hz = (nz > 1) ? (c_max.z() / (nz - 1)) : c_max.z();
+              const double r_gap = std::sqrt(hx * hx + hy * hy + hz * hz);
+              const double r_eff = std::max(r_base, r_gap);
+              if (r_eff < best_r - 1e-5 ||
+                  (std::abs(r_eff - best_r) <= 1e-5 && r_gap < best_gap - 1e-5)) {
+                best_r = r_eff;
+                best_gap = r_gap;
+                best_nx = nx;
+                best_ny = ny;
+                best_nz = nz;
+              }
+            }
+          }
+        }
+        const float radius = static_cast<float>(best_r);
+        auto coord = [](int idx, int n, double cm) -> float {
+          if (n <= 1) return 0.F;
+          return static_cast<float>(-cm + 2.0 * cm * static_cast<double>(idx) / (n - 1));
+        };
+        for (int x = 0; x < best_nx; ++x)
+          for (int y = 0; y < best_ny; ++y)
+            for (int z = 0; z < best_nz; ++z)
               attachment.spheres.push_back(
-                  {{static_cast<float>((x - 1) * cell.x()), static_cast<float>((y - 1) * cell.y()),
-                    static_cast<float>((z - 1) * cell.z())},
+                  {{coord(x, best_nx, c_max.x()), coord(y, best_ny, c_max.y()),
+                    coord(z, best_nz, c_max.z())},
                    radius});
         group.planner->attach_object(attachment);
       }

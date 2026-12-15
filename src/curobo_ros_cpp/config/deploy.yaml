@@ -15,10 +15,26 @@ curobo_motion_planning_node:
     trajopt_finetune_attempts: 1        # 先求出一条能走的轨迹后，再尝试缩短时间的次数。0 只求能走
     trajopt_num_iters: 50               # 每轮 L-BFGS 步数，必须是 25 的倍数。障碍里失败再调回 100
     trajopt_initial_check_interval: 25  # 初始迭代中每隔多少步做一次早停校验；25 保证碰撞激活距离收敛且复杂障碍自动跑到 trajopt_num_iters
-    # 直接轨迹优化失败后，选择优先使用的图搜索算法。
-    # rrt：从第 2 次尝试起允许 RRT 回退。若尝试用完且仍有候选关节目标，再试一次 PRM。
-    # prm：直接轨迹优化的尝试用完后，使用 PRM 回退。
-    trajopt_graph_planner: rrt
+    # 单双臂均直接走双向 PRM，依次验收 C2、种子精修和逐段停稳的原路径。
+    trajopt_graph_planner: biprm
+    # 路网分轮扩展，仅在当前请求内保留已检查节点。
+    prm_stages: [512, 1024, 2048, 4096]
+    prm_asymmetric_ratio: 0.25
+    prm_max_edges: 16384
+    prm_per_goal: 384
+    prm_batch: 1024
+    prm_trials: 60
+    prm_validations: 3
+    prm_candidates: 4
+    prm_neighbors: 24
+    prm_probe_step: 0.25             # 粗筛的关节空间步长，rad
+    prm_edge_step: 0.004             # 稠密复核，最大 0.004 rad
+    prm_refine: true                # 关闭则只使用验收通过的原路径
+    prm_trajopt_first: false        # false 先做局部 C2 圆滑，失败再用 PRM 初始化 TrajOpt
+    prm_refine_iters: 25            # 不超过 trajopt_num_iters
+    prm_rrt_rescue: false
+    # 时间、夹爪净空、关节距离、转角、工具倾斜
+    prm_weights: [0.35, 0.25, 0.15, 0.15, 0.10]
     trajopt_interpolation_steps: 2      # OPT 内部 B 样条采样密度，1–32；原默认 4，输出间隔由 interpolation_dt 控制
     trajopt_interpolation_buffer_size: 0  # OPT 稠密验证缓冲大小，0 使用产物默认容量（4000），避免长轨迹被容量截断拒绝
     position_tolerance: 0.005           # 笛卡尔位置成功阈值 (m)，也用于中间笛卡尔路点验收

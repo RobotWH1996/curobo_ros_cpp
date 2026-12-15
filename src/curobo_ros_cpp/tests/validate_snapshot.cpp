@@ -576,25 +576,11 @@ int main(int argc, char **argv) {
       std::cout << "PLACE_ACTION " << placed->success << " " << placed->stage << " "
                 << placed->message << std::endl;
       if (!placed->success) status = 1;
-      auto pair_client =
-          rclcpp_action::create_client<interfaces::action::PickPlace>(replay, "/pick_place");
-      if (!pair_client->wait_for_action_server(std::chrono::seconds(2)))
-        throw std::runtime_error("pick_place action unavailable");
-      interfaces::action::PickPlace::Goal pair_goal;
-      pair_goal.pick = pick;
-      pair_goal.place = place;
-      pair_goal.timeout = 60.;
-      auto pair_ack = pair_client->async_send_goal(pair_goal);
-      if (pair_ack.wait_for(std::chrono::seconds(2)) != std::future_status::ready ||
-          !pair_ack.get())
-        throw std::runtime_error("pick_place action rejected");
-      auto pair_result = pair_client->async_get_result(pair_ack.get());
-      if (pair_result.wait_for(std::chrono::seconds(60)) != std::future_status::ready)
-        throw std::runtime_error("pick_place action timeout");
-      auto paired = pair_result.get().result;
-      std::cout << "PICK_PLACE_ACTION " << paired->success << " " << paired->stage << " "
-                << paired->message << std::endl;
-      if (!paired->success) status = 1;
+      const auto combined = node->manipulate(
+          &pick, &place, 60., [] { return false; }, [](const auto &, const auto &) {});
+      if (combined.success || !combined.trajectory.points.empty() ||
+          combined.message != "provide exactly one pick or place task")
+        throw std::runtime_error("combined pick/place must be rejected before planning");
       node->planner->clear_world();
       auto target = node->robot->tool(joint_map, "left_arm");
       target.translation().z() += .02;

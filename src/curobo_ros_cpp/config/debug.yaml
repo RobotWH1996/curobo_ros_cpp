@@ -5,19 +5,36 @@ curobo_motion_planning_node:
     robot: lycus.yml                    # cuRobo 机器人 YAML，当前为 lycus.yml
     scene_model: ""                     # 静态障碍 YAML。空表示没有盒子和网格；点云另由 pointcloud_mode 决定
     warmup_iterations: 1                # TrajOpt CUDA graph warmup 次数；0 则启动快、第一次规划慢
-    trajopt_prewarm_groups: [left_arm]   # 优先预热的 OPT 规划组；其他组首次请求时完成 CUDA 初始化
+    trajopt_prewarm_groups: [left_arm, right_arm, both_arms]
     pick_place_ik_prewarm: true         # Action 就绪前预热插补 IK，不需要点云或关节反馈，不下发命令
-    pick_place_ik_prewarm_modes: [left_arm] # 优先准备常用臂，其他臂首次抓放时初始化
+    pick_place_ik_prewarm_modes: [left_arm, right_arm, both_arms]
     pick_place_ik_prewarm_samples: [33] # 常用批次数；65/129 等规格首次使用时初始化
     use_cuda_graph: true                # 是否捕获 CUDA graph；关则调试方便、稳态更慢
     interpolation_dt: 0.02               # 规划结果相邻点的时间间隔，秒。想要点更密就减小
     trajopt_num_seeds: 2                # 并行种子。关节目标各种子相同，1 最快；位姿目标失败多了再调回 4
     trajopt_finetune_attempts: 0        # 先求出一条能走的轨迹后，再尝试缩短时间的次数。0 只求能走
     trajopt_num_iters: 50               # 每轮 L-BFGS 步数，必须是 25 的倍数。障碍里失败再调回 100
-    # 直接轨迹优化失败后，选择优先使用的图搜索算法。
-    # rrt：从第 2 次尝试起允许 RRT 回退。若尝试用完且仍有候选关节目标，再试一次 PRM。
-    # prm：直接轨迹优化的尝试用完后，使用 PRM 回退。
-    trajopt_graph_planner: rrt
+    trajopt_initial_check_interval: 25  # 首轮直接优化只执行一个检查周期
+    # 单双臂均直接走双向 PRM，依次验收 C2、种子精修和逐段停稳的原路径。
+    trajopt_graph_planner: biprm
+    # 路网分轮扩展，仅在当前请求内保留已检查节点。
+    prm_stages: [512, 1024, 2048, 4096]
+    prm_asymmetric_ratio: 0.25
+    prm_max_edges: 16384
+    prm_per_goal: 384
+    prm_batch: 1024
+    prm_trials: 60
+    prm_validations: 3
+    prm_candidates: 4
+    prm_neighbors: 24
+    prm_probe_step: 0.25             # 粗筛的关节空间步长，rad
+    prm_edge_step: 0.004             # 稠密复核，最大 0.004 rad
+    prm_refine: true                # 关闭则只使用验收通过的原路径
+    prm_trajopt_first: false        # false 先做局部 C2 圆滑，失败再用 PRM 初始化 TrajOpt
+    prm_refine_iters: 25            # 不超过 trajopt_num_iters
+    prm_rrt_rescue: false
+    # 时间、夹爪净空、关节距离、转角、工具倾斜
+    prm_weights: [0.35, 0.25, 0.15, 0.15, 0.10]
     trajopt_interpolation_steps: 2      # OPT 内部 B 样条采样密度，1–32；原默认 4，输出间隔由 interpolation_dt 控制
     position_tolerance: 0.005           # 笛卡尔位置成功阈值 (m)，也用于中间笛卡尔路点验收
     orientation_tolerance: 0.05         # 笛卡尔姿态成功阈值 (rad)，也用于中间笛卡尔路点验收

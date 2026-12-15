@@ -129,6 +129,8 @@ struct PlanResult {
   bool success = false;     // 求解与该入口启用的验收均通过
   std::string message;      // 成功状态或失败诊断
   Trajectory trajectory;    // 规划轨迹。仅求 IK 时含一个关节点
+  bool start_in_collision = false;  // 起点本体或附着物自碰，换目标不能解决
+  bool mesh_validated = false;     // 仅原轨迹、原场景和原载荷的全程 GPU + FCL 验收有效
   Timing timing;            // 求解器填充的阶段耗时和尝试次数
 };
 

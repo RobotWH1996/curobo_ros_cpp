@@ -87,6 +87,7 @@ install(DIRECTORY include/ DESTINATION include PATTERN "detail" EXCLUDE)
 install(FILES "${CUROBO_NATIVE_BUILD}/libcurobo_robot_runtime.so" "${WARP_LIBRARY}" DESTINATION lib)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../artifacts DESTINATION share/${PROJECT_NAME})
+install(FILES scripts/export_robot_config.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/export_artifacts.py scripts/export_geometry.py scripts/export_scene.py DESTINATION lib/${PROJECT_NAME})
 add_library(curobo_ros_node
   src/execution/trajectory_executor.cpp

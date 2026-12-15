@@ -35,6 +35,7 @@ curobo_ros_cpp/
 │   └── scripts/
 │       ├── build.sh                    # 编 native runtime，再 colcon
 │       ├── export_artifacts.py         # 离线导出 OPT / MPC 内核
+│       ├── export_robot_config.py      # 共用机器人配置、载荷和运动连杆
 │       ├── export_geometry.py          # 离线导出 FCL 几何
 │       └── export_scene.py             # 把静态网格烘焙进 YAML
 └── artifacts/                          # 离线导出的运行时产物，不参与编译
@@ -50,9 +51,18 @@ curobo_ros_cpp/
 
 规划入口集中在 `include/curobo_ros_cpp/native_planner.hpp`。`detail/native_planner_group.hpp` 保存各规划实现共享的求解器实例与显存布局。轨迹工具、点云处理、CPU 碰撞模型和控制器执行各有对应头文件。头文件注释描述输入、单位、输出和状态约定，每个实现文件开头概述其职责。
 
-## cuRobo fast
+## 两个仓库部署
 
-求解器来自 cuRoboV2-Fast 的 `fast` 分支，路径由 `CUROBO_SOURCE_DIR` 指定。导出机用 Python 虚拟环境生成机器人相关的 AOT 产物。运行时加载这些产物和 `libcurobo_robot_runtime.so`。目标机不需要这份源码。
+在同一个父目录中检出两个配套分支。C++ 节点依赖 `MotionPlanner::plan_seeded`，已验证的 curobo 提交是 `056432b877466f3e2c9a0121f98aaf387980976e`。
+
+```bash
+git clone --branch biprm-rack-20261215 https://github.com/RobotWH1996/curobo.git
+git clone --branch biprm-rack-20261215 https://github.com/RobotWH1996/curobo_ros_cpp.git
+cd curobo_ros_cpp
+export CUROBO_SOURCE_DIR="$(cd ../curobo && pwd)"
+```
+
+首次部署按顺序准备 curobo 虚拟环境、[离线导出](#离线导出)、[构建](#构建)和[回归验证](#回归验证)。`artifacts/` 不在 Git 中。C++ 仓库内的两个导出脚本直接使用本包的 `config/robots/<robot>.yaml` 和 curobo 的机器人模型，无需另外检出 ROS Python 工程。导出机使用 Python，规划节点运行时加载 `libcurobo_robot_runtime.so` 和产物。
 
 ```text
 <curobo>/                                  # CUROBO_SOURCE_DIR
@@ -76,7 +86,7 @@ curobo_ros_cpp/
 这些接口必须在这份 fast 源码里。换提交、机器人模型、控制点数、内部插值或 `CUROBO_CUDA_ARCH` 之后，要重新导出 `artifacts`，并重新跑 `build.sh`。`CUROBO_CUDA_ARCH` 未设置时脚本使用 87。
 
 配置阶段会同时检查 fast 头文件和 `libcurobo_robot_runtime.so` 是否提供
-`plan_optimized`、`validate_configurations`、`diagnose_rrt_state`、`last_trajopt_graph_timing`、
+`plan_seeded`、`plan_optimized`、`validate_configurations`、`diagnose_rrt_state`、`last_trajopt_graph_timing`、
 `last_timeopt_capacity_diagnostics`、`last_timeopt_candidate_diagnostics` 和 `update_joint_goal`。
 失败日志会输出 RRT／PRM 起终点拒绝项，以及 TrajOpt 候选的位姿、定时和稠密验收结果。
 发布时使用同一修订的 fast 头文件和原生运行库。
@@ -279,6 +289,8 @@ ros2 service call /confirm_held_object_left std_srvs/srv/SetBool '{data: false}'
 
 启动时传入 `log_level:=debug` 可查看普通 MPC 逐拍的场景、求解和控制器交接耗时。
 
+实时感知抓取客户端额外需要提供 `perception_msgs` 的环境。默认读取相邻的 `perception_fp/install/local_setup.bash`，也可设置 `CUROBO_PERCEPTION_SETUP`。使用 `--no-perception` 可从 YAML 读目标。货架回放脚本还需相应的外部场景文件。这些依赖仅用于相应的客户端。
+
 抓取客户端用法如下。
 
 ```bash
@@ -308,19 +320,20 @@ ROS_DOMAIN_ID=176 build/curobo_ros_cpp/validate_snapshot \
 
 ## 离线导出
 
-在带 Python fast 环境的机器上执行。产物必须和运行机的 GPU 架构一致。
+从 `curobo_ros_cpp` 仓库根目录运行，确保 curobo 虚拟环境中的 PyTorch 可见目标架构的 GPU，并已安装匹配版本的 Warp、NumPy、PyYAML、trimesh 和 SciPy。导出几何无需 Python 的 python-fcl，C++ 编译和运行仍需要系统 FCL。导出使用 PyTorch 当前 GPU。原生编译用的 `CUROBO_CUDA_ARCH` 需与之对应。下面以本机导出和编译为例。
 
 ```bash
-source <curobo>/.venv/bin/activate
-python src/curobo_ros_cpp/scripts/export_artifacts.py \
-  --curobo <curobo> \
-  --python-project <curobo_ros_python> \
-  --output artifacts --robot <robot>.yml
-python src/curobo_ros_cpp/scripts/export_geometry.py \
-  --curobo <curobo> \
-  --python-project <curobo_ros_python> \
-  --output artifacts/geometry/<robot> --robot <robot>.yml
+export CUROBO_SOURCE_DIR="$(cd ../curobo && pwd)"
+PY="$CUROBO_SOURCE_DIR/.venv/bin/python"
+S=src/curobo_ros_cpp/scripts
+CUROBO_CUDA_ARCH="$("$PY" -c 'import torch; print("%d%d" % torch.cuda.get_device_capability())')"
+export CUROBO_CUDA_ARCH
+"$PY" src/curobo_ros_cpp/tests/test_export.py
+"$PY" "$S/export_artifacts.py" --curobo "$CUROBO_SOURCE_DIR" --output artifacts --robot lycus.yml
+"$PY" "$S/export_geometry.py" --curobo "$CUROBO_SOURCE_DIR" --output artifacts/geometry/lycus --robot lycus.yml
 ```
+
+机器人名称取配置文件名去掉扩展名的部分。更改本包机器人配置、碰撞设置、URDF 或网格后重新运行两条导出命令并安装更新。导出指纹包含机器人配置和共用导出模块。再次导出时会校验各组产物，匹配且完整时输出 `REUSE`。
 
 `<robot>.yml` 是 cuRobo 的机器人配置，`<robot>` 与 `config/robots/<robot>.yaml` 对应。脚本默认 OPT 为 16 个控制点、内部插值 2 步，MPC 为 6 个控制点、内部插值 4 步，并为 `left_arm`、`right_arm`、`both_arms` 各导一份。不同机器人使用各自的 `artifacts` 目录。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline-only export of the qualified Python robot into native deployment data."""
+"""Export the configured robot into native deployment data."""
 from __future__ import annotations
 
 import argparse
@@ -94,7 +94,6 @@ def reusable_artifacts(output: Path, fingerprint: str, arch: str, interpolation_
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--curobo', type=Path, required=True)
-    parser.add_argument('--python-project', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--robot', default='lycus.yml')
     parser.add_argument('--output-dt', type=float, default=.02)
@@ -105,19 +104,19 @@ def main() -> None:
     parser.add_argument('--opt-knots', nargs='+', type=int, default=[16])
     parser.add_argument('--mpc-knots', nargs='+', type=int, default=[6])
     args = parser.parse_args()
-    sys.path[:0] = [str(args.curobo), str(args.python_project / 'src/curobo_ros_python')]
+    args.curobo = args.curobo.resolve()
+    sys.path.insert(0, str(args.curobo))
     import numpy as np
     import torch
     import yaml
     from curobo.config_io import load_yaml, join_path
     from curobo.content import get_assets_path, get_robot_configs_path
     from curobo.kinematics import KinematicsCfg
-    from curobo_ros_python.planning.groups import apply_robot, GROUP_JOINTS
-    from curobo_ros_python.planning.motion_collision import configure_motion_collisions
-    from curobo_ros_python.planning.payload import configure_payload_links
+    import export_robot_config as robot_config
     from curobo._src.types import spline_layout
 
-    apply_robot(args.robot)
+    profile_path = robot_config.profile_path(args.robot)
+    profile = robot_config.load_profile(profile_path)
     # Six action controls have a valid cubic layout. The native MPC deployment
     # extends the author's conservative TrajOpt export floor and validates it.
     spline_layout.MIN_TRAJOPT_KNOTS = 6
@@ -148,7 +147,6 @@ def main() -> None:
                                     Path(get_assets_path()), robot_configs)
     joints = ET.parse(urdf).getroot().findall('joint')
     target = exporter.ExportDevice.current(torch.cuda.current_device())
-    planning = args.python_project / 'src/curobo_ros_python/curobo_ros_python/planning'
     robot_hash = file_hash(robot_source)
     curobo_commit = subprocess.check_output(
         ['git', '-C', str(args.curobo), 'rev-parse', 'HEAD'], text=True).strip()
@@ -156,12 +154,12 @@ def main() -> None:
         ['git', '-C', str(args.curobo), 'diff', '--binary', '--no-ext-diff', 'HEAD',
          '--', 'curobo', 'cpp_runtime/robot'])
     fingerprint_inputs = {
-        'schema': 2,
+        'schema': 3,
         'target': target.to_dict(),
         'robot': robot_hash,
         'assets': asset_hashes,
         'scripts': [file_hash(file) for file in (exporter_path, Path(__file__),
-                    planning / 'groups.py', planning / 'motion_collision.py', planning / 'payload.py')],
+                    Path(robot_config.__file__), profile_path)],
         'curobo_commit': curobo_commit,
         'curobo_diff': hashlib.sha256(curobo_diff).hexdigest(),
         'options': [args.opt_interpolation_steps, args.max_trajopt_seeds,
@@ -169,7 +167,6 @@ def main() -> None:
     }
     fingerprint = hashlib.sha256(json.dumps(fingerprint_inputs, sort_keys=True).encode()).hexdigest()
     for group in args.groups:
-        active = list(GROUP_JOINTS[group])
         for role, knots in [('opt', value) for value in args.opt_knots] + [('mpc', value) for value in args.mpc_knots]:
             output = args.output / group / role / str(knots)
             marker = output / 'deployment.json'
@@ -179,12 +176,9 @@ def main() -> None:
                 continue
             marker.unlink(missing_ok=True)
             output.mkdir(parents=True, exist_ok=True)
-            robot = configure_payload_links(yaml.safe_load(yaml.safe_dump(source)))
+            robot = yaml.safe_load(yaml.safe_dump(source))
             kin = robot['robot_cfg']['kinematics']
-            for joint in GROUP_JOINTS['both_arms']:
-                if joint not in active:
-                    kin.setdefault('lock_joints', {})[joint] = 0.0
-            moving = configure_motion_collisions(robot, active)
+            moving = robot_config.configure_group(kin, profile, joints, group)
             robot_file = output / 'robot.runtime.yml'
             robot_file.write_text(yaml.safe_dump(robot, sort_keys=False))
             options = argparse.Namespace(

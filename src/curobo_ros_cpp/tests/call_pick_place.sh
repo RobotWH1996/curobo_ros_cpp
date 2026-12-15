@@ -26,7 +26,7 @@ place 的放置目标继续读 YAML，不从抓取感知目标推断放置位置
 --dry-run 会读取感知、校验并打印，不提交任务；正常调用是否运动由规划节点的
 debug/deploy（execute_trajectory）配置决定，不由本脚本修改。
 脚本使用节点的当前 /joint_states，不设置机器人初始关节角。
-ROS_DOMAIN_ID 沿用当前终端。感知消息类型来自相邻的 curobo_ros_python 工作空间，
+ROS_DOMAIN_ID 沿用当前终端。实时抓取从已加载的环境或相邻的 perception_fp 获取感知消息，
 可用 CUROBO_PERCEPTION_SETUP 指向别的 setup.bash。该环境里若有旧的
 curobo_ros_interfaces，会被丢掉，Action 类型始终用本仓库的安装结果。
 可用 CUROBO_PYTHON 指定 Python。
@@ -52,7 +52,7 @@ if [[ ! -f "$ros_setup" || ! -f "$workspace_setup" ]]; then
 fi
 # shellcheck disable=SC1090
 source "$ros_setup"
-perception_setup="${CUROBO_PERCEPTION_SETUP:-$repo_root/../curobo_ros_python/install/setup.bash}"
+perception_setup="${CUROBO_PERCEPTION_SETUP:-$repo_root/../perception_fp/install/local_setup.bash}"
 if [[ -f "$perception_setup" ]]; then
     # shellcheck disable=SC1090
     source "$perception_setup"

@@ -1,0 +1,19 @@
+curobo_ros_interfaces/LeverTask left
+curobo_ros_interfaces/LeverTask right
+# False returns the synchronized, validated plan for inspection.
+bool publish_trajectory false
+# Planning timeout in seconds. Zero uses the node default.
+float64 timeout
+---
+bool success
+bool trajectory_published
+string stage
+string failed_group
+string message
+trajectory_msgs/JointTrajectory trajectory
+trajectory_msgs/JointTrajectory[] trajectories
+string[] trajectory_stages
+---
+string stage
+string group_name
+string message

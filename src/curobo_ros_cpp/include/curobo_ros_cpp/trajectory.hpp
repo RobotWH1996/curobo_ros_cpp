@@ -44,6 +44,10 @@ TrajectorySample sample_trajectory(const Trajectory &trajectory, double time);
 Trajectory concatenate(const std::vector<Trajectory> &segments);
 // 从轨迹里抽出指定关节，保持原来的时间戳。缺关节则失败。
 Trajectory select_joints(const Trajectory &trajectory, const std::vector<std::string> &names);
+// 对齐两臂时间轴并保持原路径，缺少的一侧固定在初始位置。合并结果还需整轨验收。
+Trajectory synchronized_phase(const std::array<const Trajectory *, 2> &inputs,
+                              const std::array<std::vector<std::string>, 2> &arms,
+                              const JointMap &initial);
 // 把求解器输出的部分关节补成全身轨迹。未出现的关节保持 held 里的值，速度为零。
 Trajectory expand_trajectory(const Trajectory &trajectory, const std::vector<std::string> &names,
                              const JointMap &held);
@@ -70,6 +74,10 @@ struct BlendedTrajectory {
 BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
                                      const std::vector<std::string> &arm_joints,
                                      const DynamicLimits &limits, const std::vector<bool> &contact);
+BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
+                                     const std::vector<std::string> &arm_joints,
+                                     const DynamicLimits &limits, const std::vector<bool> &contact,
+                                     double window_scale);
 // 检查每个插值区间的动态极值，判断是否需要调整时间。
 bool trajectory_needs_retiming(const Trajectory &trajectory,
                                const std::vector<std::string> &arm_joints,

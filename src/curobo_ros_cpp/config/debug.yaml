@@ -17,7 +17,16 @@ curobo_motion_planning_node:
     # 直接轨迹优化失败后，选择优先使用的图搜索算法。
     # rrt：从第 2 次尝试起允许 RRT 回退。若尝试用完且仍有候选关节目标，再试一次 PRM。
     # prm：直接轨迹优化的尝试用完后，使用 PRM 回退。
-    trajopt_graph_planner: rrt
+    # none：仅直接轨迹优化，不进入图搜索。
+    trajopt_graph_planner: none
+    environment_clearance_m: 0.0      # 仅对环境附加的净空，米
+
+    # 拨杆工艺尺寸由夹具决定，单位 m。与通用运动规划参数分开。
+    open_lever_hover_height: 0.08
+    close_lever_hover_height: 0.09
+    lever_lift_height: 0.10
+    open_lever_sweep_speed_scale: 1.0
+    close_lever_sweep_speed_scale: 1.0
     trajopt_interpolation_steps: 2      # OPT 内部 B 样条采样密度，1–32；原默认 4，输出间隔由 interpolation_dt 控制
     position_tolerance: 0.005           # 笛卡尔位置成功阈值 (m)，也用于中间笛卡尔路点验收
     orientation_tolerance: 0.05         # 笛卡尔姿态成功阈值 (rad)，也用于中间笛卡尔路点验收
@@ -41,9 +50,9 @@ curobo_motion_planning_node:
     # 统一从 joint_states_topic 读取本体和夹爪初始状态；不创建夹爪专用命令/反馈话题。
     pick_place_timeout: 180.0           # Action.timeout=0 时的整任务超时，含执行等待 (s)
     gripper_wait_time: 1.0             # 闭合/释放完成后的额外稳定等待，秒；0 不额外等待
-    keep_tool_z_vertical: true         # 工具 Z 轴竖直的轨迹优化偏好
+    keep_tool_z_vertical: true         # 工具 Z 轴竖直偏好总开关，关闭时仍保留轨迹验收
     pick_place_joint_state_max_age: 1.0 # 抓放开始时，关节反馈超过这么久就失败，秒
-    pick_place_cloud_max_age: 2.0       # 点云接收与采集年龄上限（秒），适用于关节、位姿、IK、抓放和 MPC
+    pick_place_cloud_max_age: 2.0 # 点云接收与采集年龄上限（秒），适用于关节、位姿、IK、抓放和 MPC
     joint_plan_cloud_wait_ms: 5000      # 关节规划没有合格点云时的最长等待（毫秒）
     pick_place_path_tolerance: 0.01     # 接近、抬升、撤退的直线最多偏这么远，米
     pick_place_max_placed_objects: 16   # 一次抓放里最多记住多少个已经放下的物体
@@ -55,7 +64,7 @@ curobo_motion_planning_node:
     visualize_goal_waypoints: true      # true：笛卡尔和关节角的路点/目标都发到 /curobo/goal_waypoints，规划失败也保留
 
     # --- 点云碰撞 ---
-    pointcloud_mode: "optional"         # off 不订阅点云。optional：位姿和 IK 在尚未收到点云时可用静态场景。required：要求有效点云
+    pointcloud_mode: "optional" # off 不订阅点云。optional：位姿和 IK 在尚未收到点云时可用静态场景。required：要求有效点云
     self_filter_mode: "apply"             # off 不区分本体。observe 只画出被判成本体的点，碰撞仍保留它们。apply 才从碰撞里删掉。改完要重启
     self_filter_padding: 0.05           # 网格和碰撞球的额外外扩距离（米）
     self_filter_max_processing_ms: 300.0 # 一帧本体过滤最多花这么久，毫秒。超时后已确认的本体点仍删除，没查完的点留在障碍里
@@ -93,4 +102,3 @@ curobo_motion_planning_node:
     mpc_target_topic: /curobo/target    # 输入 MpcTarget（左右臂位姿合一条）
     mpc_plan_topic: /curobo/mpc_plan    # 输出 MpcPlan（左右轨迹 + 结果）
     mpc_missing_target_warn_period: 2.0 # 只有一只手有目标时，隔这么久告警一次，秒。缺目标的那只手保持当前末端
-    waypoint_joint_tolerance: 0.1       # 保留实机配置项，当前规划节点未读取

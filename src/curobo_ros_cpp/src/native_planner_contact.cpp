@@ -1,12 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0
 // 求解和验收接近、抬升、撤退等接触段的笛卡尔直线插补。
 #include "curobo_ros_cpp/detail/native_planner_group.hpp"
+#include "curobo_ros_cpp/wrist_coupling.hpp"
+#include <Eigen/Cholesky>
+#include <Eigen/SVD>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
+#include <exception>
 #include <rclcpp/rclcpp.hpp>
 
 namespace curobo_ros_cpp {
+namespace {
+// Damped least squares in each arm's own joint space. Only propose rows;
+// the regular contact spline, joint, self-collision and dispatch checks still apply.
+bool track_tool(const RobotModel &robot, JointMap &state, const std::string &arm,
+                const Transform &goal, double position_tol, double angle_tol) {
+  const auto &names = robot.profile.groups.at(arm);
+  // Convert angular residuals to metres, favouring position during contact.
+  const double weight = .8 * position_tol / angle_tol;
+  const auto residual = [&]() {
+    const auto pose = robot.tool(state, arm);
+    Eigen::Matrix<double, 6, 1> e;
+    e.head<3>() = goal.translation() - pose.translation();
+    const Eigen::AngleAxisd dr(goal.linear() * pose.linear().transpose());
+    e.tail<3>() = weight * dr.angle() * dr.axis();
+    return e;
+  };
+  Eigen::MatrixXd jac(6, names.size());
+  constexpr double delta = 1e-6, damping = .1;
+  for (int it = 0; it < 8; ++it) {
+    const auto e = residual();
+    if (!e.allFinite()) return false;
+    if (e.norm() < .02 * position_tol) break;
+    for (size_t j = 0; j < names.size(); ++j) {
+      auto &q = state.at(names[j]);
+      const double original = q;
+      q += delta;
+      jac.col(j) = (e - residual()) / delta;
+      q = original;
+    }
+    Eigen::MatrixXd h = jac * jac.transpose();
+    h.diagonal().array() += damping * damping;
+    const Eigen::VectorXd step = jac.transpose() * h.ldlt().solve(e);
+    if (!step.allFinite()) return false;
+    for (size_t j = 0; j < names.size(); ++j) state.at(names[j]) += step[j];
+  }
+  const auto e = residual();
+  return e.head<3>().norm() < position_tol && e.tail<3>().norm() < weight * angle_tol;
+}
+}  // namespace
 // 每种批次数跑一次接触逆解，把对应的图先捕获好。
 void NativePlanner::warmup_interpolation(const std::string &name, const std::vector<int> &samples) {
   auto &group = get(name);
@@ -74,8 +118,90 @@ NativePlanner::ContactPath NativePlanner::linear_contact(const std::string &tool
 }
 
 PlanResult NativePlanner::interpolate(const std::string &name, const JointMap &state,
-                                      const Transform &start, const Transform &end) {
-  return interpolate_path(name, state, {linear_contact(robot_.profile.tools.at(name), start, end)});
+                                      const Transform &start, const Transform &end,
+                                      double preferred_end_wrist_margin) {
+  const auto &tool = robot_.profile.tools.at(name);
+  const std::vector<ContactPath> paths{linear_contact(tool, start, end)};
+  if (preferred_end_wrist_margin <= 0.) return interpolate_path(name, state, paths);
+
+  auto &group = get(name);
+  const auto wrists = wrist_coupling_columns(group.names, robot_.profile.groups);
+  if (group.dof != 7 || wrists.size() != 1) return interpolate_path(name, state, paths);
+  const auto &wrist = wrists.front();
+  const auto margin = [&](const auto &joints) {
+    return wrist_coupling_margin(wrist.arm, joints[wrist.j6], joints[wrist.j7]);
+  };
+
+  const auto search_started = Clock::now();
+  PlanResult original;
+  std::exception_ptr original_error;
+  try {
+    original = interpolate_path(name, state, paths);
+  } catch (const ContactPathFailure &) {
+    original_error = std::current_exception();
+  }
+  double best_margin = original.success ? margin(original.trajectory.points.back().positions)
+                                        : -std::numeric_limits<double>::infinity();
+  if (best_margin >= preferred_end_wrist_margin) return original;
+
+  JointMap origin = state;
+  if (original.success)
+    for (int j = 0; j < group.dof; ++j)
+      origin[group.names[j]] = original.trajectory.points.back().positions[j];
+  const auto jac = jacobian(name, origin, {tool});
+  std::optional<PlanResult> improved;
+  if (jac.allFinite()) {
+    // The right singular vector with the smallest singular value is the
+    // one-dimensional redundancy direction of this six-axis tool pose.
+    const Eigen::JacobiSVD<Eigen::MatrixXd> decomposition(jac, Eigen::ComputeFullV);
+    const Eigen::VectorXd tangent = decomposition.matrixV().col(group.dof - 1);
+    const auto seed_at = [&](double offset) {
+      JointMap seed = origin;
+      for (int j = 0; j < group.dof; ++j)
+        seed[group.names[j]] = std::clamp(origin.at(group.names[j]) + offset * tangent[j],
+                                          double(group.lower[j]), double(group.upper[j]));
+      return seed;
+    };
+    const auto seed_wrist_margin = [&](double offset) {
+      const auto seed = seed_at(offset);
+      return wrist_coupling_margin(wrist.arm, seed.at(group.names[wrist.j6]),
+                                   seed.at(group.names[wrist.j7]));
+    };
+    const double direction = seed_wrist_margin(.005) >= seed_wrist_margin(-.005) ? 1. : -1.;
+    for (const double distance : {.005, .010, .020, .04, .08, .16, .30, .45}) {
+      for (const double sign : {direction, -direction}) {
+        const auto seed = seed_at(sign * distance);
+        const auto solution = inverse_kinematics(name, seed, {{tool, end}}, false);
+        if (!solution.success) continue;
+        const auto &endpoint = solution.trajectory.points.back().positions;
+        const double endpoint_margin = margin(endpoint);
+        if (endpoint_margin <= best_margin + 1e-5) continue;
+        try {
+          auto candidate = interpolate_path(name, state, paths, &endpoint);
+          if (!candidate.success) continue;
+          // Only replace the incumbent with a full continuous, self-collision-
+          // free lift. Contact motion intentionally skips environment geometry.
+          retime_dynamics(candidate.trajectory, robot_.profile.groups.at(name), dynamic_limits(name));
+          validate(name, state, candidate.trajectory, true, std::nullopt, true, {}, false);
+          best_margin = margin(candidate.trajectory.points.back().positions);
+          improved = std::move(candidate);
+        } catch (const ContactPathFailure &) {
+          continue;
+        } catch (const TrajectoryCandidateRejected &) {
+          continue;
+        }
+        if (best_margin >= preferred_end_wrist_margin) break;
+      }
+      if (best_margin >= preferred_end_wrist_margin) break;
+    }
+  }
+  if (improved) {
+    improved->timing.ik_ms = elapsed_ms(search_started);
+    return std::move(*improved);
+  }
+  if (original_error) std::rethrow_exception(original_error);
+  original.timing.ik_ms = elapsed_ms(search_started);
+  return original;
 }
 
 PlanResult NativePlanner::interpolate_both(const JointMap &state,
@@ -89,110 +215,9 @@ PlanResult NativePlanner::interpolate_both(const JointMap &state,
   return interpolate_path("both_arms", state, paths);
 }
 
-NativePlanner::ContactApproach NativePlanner::plan_contact_approach(
-    const std::string &name, const JointMap &state,
-    const std::map<std::string, Transform> &precontact,
-    const std::map<std::string, Transform> &contact, const Payloads &grasp_targets,
-    const std::function<void()> &check, bool rrt_on_first_attempt) {
-  const auto &joints = robot_.profile.groups.at(name);
-  ContactApproach result;
-  const auto approach_started = Clock::now();
-  result.approach = plan_pose(name, state, precontact, 3, rrt_on_first_attempt,
-                              /*validate_for_dispatch=*/false, /*prefer_tool_upright=*/true);
-  result.approach_ms = elapsed_ms(approach_started);
-  if (!result.approach.success) return result;
-
-  auto descend_from = [&](const std::vector<double> &candidate) {
-    check();
-    auto at = state;
-    for (size_t i = 0; i < joints.size(); ++i) at[joints[i]] = candidate[i];
-    const auto started = Clock::now();
-    PlanResult descent;
-    try {
-      descent = name == "both_arms" ? interpolate_both(at, contact)
-                                    : interpolate(name, at, robot_.tool(at, name), contact.begin()->second);
-      if (descent.success) {
-        // 先按五次多项式峰值重定时，避免有限差分与样条插值 2~4% 误差触发不必要的下探构型回退。
-        retime_dynamics(descent.trajectory, joints, dynamic_limits(name));
-        validate(name, at, descent.trajectory, true, std::nullopt, /*mesh_along_path=*/true,
-                 grasp_targets, /*environment=*/false);
-      }
-    } catch (const ContactPathFailure &error) {
-      descent.success = false;
-      descent.message = error.what();
-    } catch (const TrajectoryCandidateRejected &error) {
-      descent.success = false;
-      descent.message = error.what();
-    }
-    result.descent_ms = elapsed_ms(started);
-    return descent;
-  };
-
-  const auto &original = result.approach.trajectory.points.back().positions;
-  result.descent = descend_from(original);
-  if (result.descent.success) return result;
-  const double original_descent_ms = result.descent_ms;
-  const auto logger = rclcpp::get_logger("curobo_motion_planning_node");
-  RCLCPP_WARN(logger, "【下探 · 构型选择】group=%s ｜ 原构型下探失败 ｜ %s",
-              name.c_str(), result.descent.message.c_str());
-
-  const auto search_started = Clock::now();
-  std::vector<std::vector<double>> candidates;
-  const auto ik = inverse_kinematics(name, state, precontact, /*collision=*/true,
-                                     /*prefer_nearby=*/true, &candidates);
-  std::vector<std::vector<double>> tried{original};
-  size_t checked = 0;
-  size_t connected = 0;
-  std::string last_alternative_failure = ik.success ? "" : ik.message;
-  for (const auto &candidate : candidates) {
-    const bool duplicate = std::any_of(tried.begin(), tried.end(), [&](const auto &previous) {
-      for (size_t i = 0; i < candidate.size(); ++i)
-        if (std::abs(candidate[i] - previous[i]) > 1e-3) return false;
-      return true;
-    });
-    if (duplicate) continue;
-    tried.push_back(candidate);
-    ++checked;
-    auto descent = descend_from(candidate);
-    if (!descent.success) {
-      last_alternative_failure = descent.message;
-      continue;
-    }
-    ++connected;
-    check();
-    auto approach = plan_joint(name, state, candidate);
-    if (!approach.success) {
-      last_alternative_failure = approach.message;
-      continue;
-    }
-    // Use the cached descent only when joint planning reaches its exact start.
-    const auto &endpoint = approach.trajectory.points.back().positions;
-    if (endpoint != candidate) {
-      descent = descend_from(endpoint);
-      if (!descent.success) {
-        last_alternative_failure = descent.message;
-        continue;
-      }
-    }
-    result.approach_ms += elapsed_ms(search_started) - result.descent_ms;
-    result.approach = std::move(approach);
-    result.descent = std::move(descent);
-    RCLCPP_INFO(logger, "【下探 · 构型选择】group=%s ｜ 已换用通过下探验收的构型 ｜ 已检查 %zu 组",
-                name.c_str(), checked);
-    return result;
-  }
-  result.approach_ms += elapsed_ms(search_started);
-  result.descent_ms = original_descent_ms;
-  result.descent.message += " | 检查备选逆解=" + std::to_string(checked) +
-                            " | 通过下探验收=" + std::to_string(connected);
-  if (!last_alternative_failure.empty())
-    result.descent.message += " | 最后一个备选结果：" + last_alternative_failure;
-  return result;
-}
-
 PlanResult NativePlanner::interpolate_arc(const std::string &name, const JointMap &state,
                                            const Transform &start, const Eigen::Vector2d &center,
-                                           double sweep) {
+                                           double sweep, bool batch_only) {
   const Eigen::Vector2d radial = start.translation().head<2>() - center;
   const double radius = radial.norm(), length = radius * std::abs(sweep);
   const auto pose_at = [&](double alpha) {
@@ -208,14 +233,22 @@ PlanResult NativePlanner::interpolate_arc(const std::string &name, const JointMa
   };
   const int required = std::max(3, static_cast<int>(std::ceil(length / .005)) + 1);
   return interpolate_path(name, state, {{robot_.profile.tools.at(name), length, .003, required,
-                                         pose_at, progress}});
+                                         pose_at, progress}}, nullptr, batch_only);
 }
 
 PlanResult NativePlanner::interpolate_path(
-    const std::string &name, const JointMap &state, const std::vector<ContactPath> &paths) {
+    const std::string &name, const JointMap &state, const std::vector<ContactPath> &paths,
+    const std::vector<double> *pinned_endpoint, bool batch_only, bool *retry_on_rejection) {
   const auto before = Clock::now();
   synchronize(name, state);
   auto &group = get(name);
+  const auto wrists = wrist_coupling_columns(group.names, robot_.profile.groups);
+  const auto wrist_violation = [&](const auto &values, size_t offset) {
+    return std::find_if(wrists.begin(), wrists.end(), [&](const auto &wrist) {
+      return wrist_coupling_margin(wrist.arm, values[offset + wrist.j6], values[offset + wrist.j7]) <
+             -wrist_coupling_tolerance;
+    });
+  };
   int required = 0;
   for (const auto &path : paths) {
     required = std::max(required, path.samples);
@@ -230,48 +263,90 @@ PlanResult NativePlanner::interpolate_path(
   };
   int count = 33;
   while (count < required) count = 2 * count - 1;
-  auto endpoint = inverse_kinematics(name, state, targets_at(1.), false);
-  if (!endpoint.success) return endpoint;
+  PlanResult endpoint;
+  if (!pinned_endpoint) endpoint = inverse_kinematics(name, state, targets_at(1.), false);
   const auto first = positions(group, state);
-  const auto last = endpoint.trajectory.points.back().positions;
-  const auto fixed = robot_.forward(state);
-  std::vector<float> p, q, seeds;
-  for (int i = 0; i < count; ++i) {
-    const double alpha = static_cast<double>(i) / (count - 1);
-    const auto desired = targets_at(alpha);
-    for (const auto &frame : group.tool_names) {
-      const auto found = desired.find(frame);
-      const auto &at = found == desired.end() ? fixed.at(frame) : found->second;
-      Eigen::Quaterniond rotation(at.linear());
-      for (int axis = 0; axis < 3; ++axis) p.push_back(at.translation()[axis]);
-      q.insert(q.end(), {static_cast<float>(rotation.w()), static_cast<float>(rotation.x()),
-                         static_cast<float>(rotation.y()), static_cast<float>(rotation.z())});
+  if (const auto hit = wrist_violation(first, 0); hit != wrists.end())
+    throw ContactPathFailure("contact start violates J6/J7 coupled soft limit: " + std::string(hit->arm));
+  std::vector<float> rows;
+  bool batch_valid = false;
+  if (pinned_endpoint || endpoint.success) {
+    const auto &last = pinned_endpoint ? *pinned_endpoint : endpoint.trajectory.points.back().positions;
+    const auto fixed = robot_.forward(state);
+    std::vector<float> p, q, seeds;
+    for (int i = 0; i < count; ++i) {
+      const double alpha = static_cast<double>(i) / (count - 1);
+      const auto desired = targets_at(alpha);
+      for (const auto &frame : group.tool_names) {
+        const auto found = desired.find(frame);
+        const auto &at = found == desired.end() ? fixed.at(frame) : found->second;
+        Eigen::Quaterniond rotation(at.linear());
+        for (int axis = 0; axis < 3; ++axis) p.push_back(at.translation()[axis]);
+        q.insert(q.end(), {static_cast<float>(rotation.w()), static_cast<float>(rotation.x()),
+                           static_cast<float>(rotation.y()), static_cast<float>(rotation.z())});
+      }
+      for (int j = 0; j < group.dof; ++j) seeds.push_back(first[j] + alpha * (last[j] - first[j]));
     }
-    for (int j = 0; j < group.dof; ++j) seeds.push_back(first[j] + alpha * (last[j] - first[j]));
+    group.ik_goals.upload(p);
+    group.ik_quaternions.upload(q);
+    group.ik_seeds_buffer.upload(seeds);
+    curobo::robot::IkSolveRequest request;
+    request.goal_positions = group.ik_goals.get();
+    request.goal_quaternions = group.ik_quaternions.get();
+    request.seed_positions = group.ik_seeds_buffer.get();
+    request.solution = group.ik_solution.get();
+    request.success = group.ik_success.get();
+    request.position_error = group.ik_position_error.get();
+    request.orientation_error = group.ik_orientation_error.get();
+    request.collision_cost = group.ik_collision.get();
+    request.batch_size = count;
+    group.batch_ik->solve(request);
+    const auto flags = group.ik_success.host(count);
+    rows = group.ik_solution.host(count * group.dof);
+    for (int j = 0; j < group.dof; ++j) rows[j] = first[j];
+    if (pinned_endpoint)
+      std::copy(last.begin(), last.end(), rows.end() - group.dof);
+    batch_valid = std::all_of(flags.begin() + (pinned_endpoint ? 1 : 0),
+                              flags.end() - (pinned_endpoint ? 1 : 0),
+                              [](auto value) { return value != 0; });
+    for (int i = 1; i < count && batch_valid; ++i) {
+      batch_valid = wrist_violation(rows, i * group.dof) == wrists.end();
+      for (int j = 0; j < group.dof; ++j)
+        batch_valid =
+            batch_valid && std::abs(rows[i * group.dof + j] - rows[(i - 1) * group.dof + j]) <= .15;
+    }
   }
-  group.ik_goals.upload(p);
-  group.ik_quaternions.upload(q);
-  group.ik_seeds_buffer.upload(seeds);
-  curobo::robot::IkSolveRequest request;
-  request.goal_positions = group.ik_goals.get();
-  request.goal_quaternions = group.ik_quaternions.get();
-  request.seed_positions = group.ik_seeds_buffer.get();
-  request.solution = group.ik_solution.get();
-  request.success = group.ik_success.get();
-  request.position_error = group.ik_position_error.get();
-  request.orientation_error = group.ik_orientation_error.get();
-  request.collision_cost = group.ik_collision.get();
-  request.batch_size = count;
-  group.batch_ik->solve(request);
-  auto flags = group.ik_success.host(count);
-  auto rows = group.ik_solution.host(count * group.dof);
-  for (int j = 0; j < group.dof; ++j) rows[j] = first[j];
-  bool batch_valid = std::all_of(flags.begin(), flags.end(), [](auto value) { return value != 0; });
-  for (int i = 1; i < count; ++i)
-    for (int j = 0; j < group.dof; ++j)
-      batch_valid =
-          batch_valid && std::abs(rows[i * group.dof + j] - rows[(i - 1) * group.dof + j]) <= .15;
+  if (!batch_valid && !endpoint.success && retry_on_rejection && name == "both_arms") {
+    // A local path that fails retiming or validation must remain eligible for
+    // the original parallel continuation search.
+    *retry_on_rejection = true;
+    const auto start = Clock::now();
+    JointMap current = state;
+    rows = first;
+    count = required;
+    for (int k = 1; k < count; ++k) {
+      const auto goals = targets_at(double(k) / (count - 1));
+      const auto advance = [&](const std::string &arm) {
+        return track_tool(robot_, current, arm, goals.at(robot_.profile.tools.at(arm)),
+                          settings.position_tolerance, settings.orientation_tolerance);
+      };
+      if (!advance("left_arm") || !advance("right_arm")) break;
+      const auto q = positions(group, current);
+      bool valid = wrist_violation(q, 0) == wrists.end();
+      for (int j = 0; j < group.dof; ++j)
+        valid = valid && q[j] >= group.lower[j] && q[j] <= group.upper[j] &&
+                std::abs(q[j] - rows[rows.size() - group.dof + j]) <= .15;
+      if (!valid) break;
+      rows.insert(rows.end(), q.begin(), q.end());
+    }
+    batch_valid = rows.size() == size_t(count * group.dof);
+    RCLCPP_INFO(rclcpp::get_logger("curobo_motion_planning_node"),
+                "【下探 · 雅可比跟踪】%zu/%d ｜ %.2f ms", rows.size() / group.dof, count, elapsed_ms(start));
+  }
   if (!batch_valid) {
+    if (batch_only) throw NeedsContinuation("contact path needs sequential IK");
+    if (pinned_endpoint) throw ContactPathFailure("preferred wrist endpoint has no continuous batch IK path");
+    // A distant endpoint IK miss can still be reached by seeding short Cartesian intervals.
     JointMap previous = state;
     std::vector<float> continuation = first;
     std::deque<double> pending;
@@ -289,8 +364,15 @@ PlanResult NativePlanner::interpolate_path(
           valid = valid && std::abs(step.trajectory.points.back().positions[j] -
                                     previous.at(group.names[j])) <= .15;
       if (!valid) {
-        if (alpha - previous_alpha <= 1e-4 || calls >= 2000)
-          throw ContactPathFailure("contact IK continuation failed or discontinuous");
+        if (alpha - previous_alpha <= 1e-4 || calls >= 2000) {
+          if (!endpoint.success) {
+            endpoint.message += " | contact IK continuation failed or discontinuous";
+            endpoint.timing.ik_ms = elapsed_ms(before);
+            return endpoint;
+          }
+          throw ContactPathFailure("contact IK continuation failed or discontinuous" +
+                                   (step.success ? std::string{} : ": " + step.message));
+        }
         pending.push_front(alpha);
         pending.push_front(.5 * (alpha + previous_alpha));
         continue;
@@ -315,6 +397,9 @@ PlanResult NativePlanner::interpolate_path(
   for (int i = 0; i < input_count; ++i)
     for (int j = 0; j < group.dof; ++j) original[i][j] = rows[i * group.dof + j];
 
+  const auto tool = robot_.profile.tools.find(name);
+  const bool single_tool = paths.size() == 1 && tool != robot_.profile.tools.end() &&
+                           paths.front().tool == tool->second;
   // Smooth high-frequency independent batch-IK jitter while pinning endpoints and
   // verifying every interior point stays well within half the Cartesian path tolerance.
   if (input_count >= 5) {
@@ -337,9 +422,9 @@ PlanResult NativePlanner::interpolate_path(
         check_state[group.names[j]] = qj;
       }
       if (!smooth_ok) break;
-      const auto actual = robot_.forward(check_state);
+      const auto actual = single_tool ? std::map<std::string, Transform>{} : robot_.forward(check_state);
       for (const auto &path : paths) {
-        const auto &pose = actual.at(path.tool);
+        const auto pose = single_tool ? robot_.tool(check_state, name) : actual.at(path.tool);
         const double along = path.progress(pose), alpha = along / path.length;
         const auto projected = path.pose_at(alpha);
         const Eigen::Quaterniond expected(path.pose_at(std::clamp(alpha, 0., 1.)).linear());
@@ -447,6 +532,8 @@ PlanResult NativePlanner::interpolate_path(
   }
   if (!retimed) throw ContactPathFailure("contact retiming failed dynamic limits");
   for (int i = 0; i < count; ++i) {
+    if (const auto hit = wrist_violation(positions[i], 0); hit != wrists.end())
+      throw ContactPathFailure("contact retiming violates J6/J7 coupled soft limit: " + std::string(hit->arm));
     trajectory_msgs::msg::JointTrajectoryPoint point;
     point.time_from_start = duration(i * sample_dt / speed);
     for (int j = 0; j < group.dof; ++j) {
@@ -461,11 +548,12 @@ PlanResult NativePlanner::interpolate_path(
   const int samples = static_cast<int>(std::ceil(total / .02));
   TrajectorySampler sampler(result.trajectory);
   JointMap full = state;
-  const auto tool = robot_.profile.tools.find(name);
-  const bool single_tool = paths.size() == 1 && tool != robot_.profile.tools.end() &&
-                           paths.front().tool == tool->second;
   for (int i = 0; i <= samples; ++i) {
-    const auto &at = sampler.sample(total * i / samples);
+    const double time = total * i / samples;
+    const auto &at = sampler.sample(time);
+    if (const auto hit = wrist_violation(at.position, 0); hit != wrists.end())
+      throw ContactPathFailure("contact spline violates J6/J7 coupled soft limit: " +
+                               std::string(hit->arm) + " | time=" + std::to_string(time) + " s");
     for (int j = 0; j < group.dof; ++j) {
       full[group.names[j]] = at.position[j];
       const float lower = group.lower[j];

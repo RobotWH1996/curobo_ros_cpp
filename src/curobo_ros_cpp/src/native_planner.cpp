@@ -27,6 +27,8 @@ Eigen::VectorXd eigen(const std::vector<float> &values) {
 NativePlanner::NativePlanner(RobotModel &robot, std::string artifacts,
                              PlannerSettings configuration)
     : settings(std::move(configuration)), robot_(robot), artifacts_(std::move(artifacts)) {
+  if (settings.graph != "none" && settings.graph != "rrt" && settings.graph != "prm")
+    throw std::invalid_argument("trajopt_graph_planner must be none, rrt or prm");
   if (settings.device != "cuda:0")
     throw std::invalid_argument("mpc_device must be cuda:0 in the ROS native runtime");
   if (!std::isfinite(settings.dt) || settings.dt <= 0. ||
@@ -113,6 +115,11 @@ std::unique_ptr<NativePlanner::Group> NativePlanner::create_group(const std::str
   group->limits = {limit("velocity_bounds"), limit("acceleration_bounds"), limit("jerk_bounds")};
   curobo::robot::MotionPlanningConfig configuration;
   auto &opt = configuration.trajectory_optimization;
+  const float clearance = static_cast<float>(robot_.environment_clearance_m);
+  opt.environment_clearance = clearance;
+  opt.collision_activation_distance += clearance;
+  configuration.inverse_kinematics.collision_activation_distance = clearance;
+  configuration.rrt.collision_activation_distance = clearance;
   opt.num_seeds = settings.seeds;
   opt.num_knots = knots;
   opt.max_iterations = settings.iterations;
@@ -149,6 +156,9 @@ std::unique_ptr<NativePlanner::Group> NativePlanner::create_group(const std::str
       std::make_unique<curobo::robot::MotionPlanner>(root.string(), configuration, scene_.get());
   group->kinematics = std::make_unique<curobo::robot::Kinematics>(root.string());
   auto ik_config = configuration.inverse_kinematics;
+  // The original endpoint plus global and local IK seeds can request continuation.
+  const int branches = name == "both_arms" && !mpc_mode && settings.graph == "none"
+      ? std::min(2 * group->ik_seeds + 1, Group::kIkBatchCapacity / 4) : 1;
   group->ik = group->planner->create_inverse_kinematics(ik_config);
   if (!mpc_mode) {
     ik_config.num_seeds = 1;
@@ -159,7 +169,7 @@ std::unique_ptr<NativePlanner::Group> NativePlanner::create_group(const std::str
     ik_config.max_batch_size = Group::kIkBatchCapacity;
     group->batch_ik =
         std::make_unique<curobo::robot::InverseKinematics>(root.string(), ik_config, nullptr);
-    ik_config.max_batch_size = 1;
+    ik_config.max_batch_size = branches;
     ik_config.num_seeds = 4;
     ik_config.lm_num_seeds = 4;
     ik_config.exit_early = false;
@@ -178,6 +188,26 @@ std::unique_ptr<NativePlanner::Group> NativePlanner::create_group(const std::str
     if (!file.read(reinterpret_cast<char *>(indices.data()), indices.size() * sizeof(int16_t)))
       throw std::runtime_error("invalid link sphere map");
     sphere_links.insert(indices.begin(), indices.end());
+    if (!mpc_mode) {
+      // Read the optimizer's own spheres, without the point-cloud filter padding.
+      const auto spheres = tensor_file(root, ik_manifest["tensors"]["link_spheres"]);
+      if (spheres.size() != 4 * indices.size()) throw std::runtime_error("invalid sphere layout");
+      for (int index : sphere_links) {
+        const auto &link = group->link_names.at(index);
+        const auto chain = robot_.active_chain(link, group->names);
+        if (chain.empty()) continue;
+        for (const auto &tool : group->tool_names) {
+          const auto arm = robot_.active_chain(tool, group->names);
+          if (arm.empty() || arm.front() != chain.front()) continue;
+          Group::ProbeLink probe{link, tool, arm == chain, {}};
+          for (size_t i = 0; i < indices.size(); ++i)
+            if (indices[i] == index && spheres[4*i + 3] > 0.F)
+              probe.spheres.push_back(Eigen::Map<const Eigen::Vector4f>(&spheres[4*i]).cast<double>());
+          if (!probe.spheres.empty()) group->probes.push_back(std::move(probe));
+          break;
+        }
+      }
+    }
   }
   const auto moving_names = group->metadata["moving_links"].as<std::vector<std::string>>();
   for (const auto &link : group->link_names) {
@@ -191,7 +221,7 @@ std::unique_ptr<NativePlanner::Group> NativePlanner::create_group(const std::str
   group->seed_goals.resize(group->seeds * group->dof);
   group->ik_goals.resize(Group::kIkBatchCapacity * group->tools * 3);
   group->ik_quaternions.resize(Group::kIkBatchCapacity * group->tools * 4);
-  group->ik_current.resize(group->dof);
+  group->ik_current.resize(branches * group->dof);
   group->ik_seeds_buffer.resize(Group::kIkBatchCapacity * group->dof);
   group->ik_solution.resize(Group::kIkBatchCapacity * group->dof);
   group->ik_success.resize(Group::kIkBatchCapacity);

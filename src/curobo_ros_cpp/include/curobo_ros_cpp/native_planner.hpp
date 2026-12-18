@@ -4,6 +4,7 @@
 #include <curobo_robot_runtime/kinematics.h>
 #include <curobo_robot_runtime/motion_planner.h>
 #include <curobo_robot_runtime/mpc.h>
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -89,7 +90,7 @@ struct PlannerSettings {
   bool mpc_run_ik = false;            // MPC 每拍是否先跑逆解
   bool cuda_graph = true;             // 捕获 CUDA graph。关闭后每次都重新发射内核
   bool vertical = true;               // 工具竖直偏好
-  std::string graph = "rrt";          // 图搜索后端：rrt 或 prm
+  std::string graph = "none";         // 默认纯直解，显式配置可选 rrt 或 prm
   double dt = .02;                    // 输出轨迹的时间间隔，秒
   double velocity_scale = .5;         // 速度上限的使用比例，范围 (0, 1]
   double position_tolerance = .005;   // 位置成功阈值，米
@@ -150,8 +151,7 @@ class NativePlanner {
   void load_static_scene(const std::string &file);
   // 按基座系 pose 与三边长度 size 添加盒状障碍。超出已放置物体或场景容量时抛异常。
   void add_placed_object(const Transform &pose, const Eigen::Vector3d &size);
-  // 清除已放置物体并更新碰撞场景。
-  void clear_placed_objects();
+  void add_placed_objects(const Payloads &objects);
   // 复制当前动态场景，供抓放操作结束后恢复。
   WorldState world_state() const;
   const std::vector<Point> &world_points() const { return world_points_; }
@@ -185,8 +185,10 @@ class NativePlanner {
   struct ContactApproach {
     PlanResult approach, descent;
     double approach_ms = 0., descent_ms = 0.;
+    std::map<std::string, Transform> precontact;  // 规划采用的预接触目标
+    bool shortened = false;
   };
-  // 按预接触构型验收整段直线下探，不能下探时尝试其它逆解。
+  // 按预接触构型验收整段直线下探。环境阻挡接近目标时尝试缩短接近距离。
   ContactApproach plan_contact_approach(const std::string &group, const JointMap &state,
                                        const std::map<std::string, Transform> &precontact,
                                        const std::map<std::string, Transform> &contact,
@@ -195,17 +197,18 @@ class NativePlanner {
   // 按基座系 start 和 end 生成接触段。沿直线与姿态插值求 IK，再重定时。
   // 验收位置限位、关节连续性、动态限位及末端路径偏差，接触段跳过碰撞检查。
   PlanResult interpolate(const std::string &group, const JointMap &state, const Transform &start,
-                         const Transform &end);
+                         const Transform &end, double preferred_end_wrist_margin = 0.);
   PlanResult interpolate_both(const JointMap &state, const std::map<std::string, Transform> &targets);
   PlanResult interpolate_arc(const std::string &group, const JointMap &state,
                              const Transform &start, const Eigen::Vector2d &center,
-                             double sweep);
+                             double sweep, bool batch_only = false);
+  struct NeedsContinuation : ContactPathFailure { using ContactPathFailure::ContactPathFailure; };
   // 采样检查限位和 GPU 碰撞。FCL 默认检查端点，mesh_along_path 检查所有采样。
   // collision=false 跳过碰撞，environment=false 仅跳过环境，保留自碰撞和工件检查。
   void validate(const std::string &group, const JointMap &state, const Trajectory &trajectory,
                 bool collision = true, std::optional<double> velocity_scale = std::nullopt,
                 bool mesh_along_path = false, const Payloads &grasp_targets = {},
-                bool environment = true);
+                bool environment = true, bool check_static_geometry = false);
   // 返回组内关节的执行限位。速度、加速度和 jerk 分别乘速度比例的一、二、三次方。
   DynamicLimits dynamic_limits(const std::string &group,
                                std::optional<double> velocity_scale = std::nullopt);
@@ -241,26 +244,69 @@ class NativePlanner {
   };
   ContactPath linear_contact(const std::string &tool, const Transform &start, const Transform &end) const;
   PlanResult interpolate_path(const std::string &name, const JointMap &state,
-                              const std::vector<ContactPath> &paths);
+                              const std::vector<ContactPath> &paths,
+                              const std::vector<double> *pinned_endpoint = nullptr, bool batch_only = false,
+                              bool *retry_on_rejection = nullptr);
   // 一个规划组的运行时。定义在私有头文件里，供规划器各实现文件共享。
   struct Group;
+  bool endpoint_blocked_by_environment(Group &group, const JointMap &state,
+                                       const std::map<std::string, Transform> &targets,
+                                       const Payloads &grasp_targets);
+  struct ReturnSearch;
+  Eigen::Vector3d cloud_exit(const Group &group, const JointMap &state, const Transform &inside,
+                             const Transform &outside) const;
+  PlanResult plan_passage_entry(Group &group, const JointMap &state, const Transform &target,
+                                bool prefer_tool_upright);
+  void shorten_arm_motion(Group &group, const JointMap &state, PlanResult &result);
+  Trajectory direct_arm_motion(Group &group, const JointMap &state,
+                               const std::vector<float> &start, const std::vector<float> &goal,
+                               bool pose, std::vector<uint8_t> &violations);
+  PlanResult plan_joint_return(Group &group, const JointMap &state,
+                              const std::vector<float> &start, const std::vector<float> &goal);
   // 从 artifacts/<group>/opt 或 mpc/<knots> 加载求解器、逆解和缓冲。
   std::unique_ptr<Group> create_group(const std::string &group, int knots, bool mpc);
   // 取出已加载的组。没有则创建。mpc 选择 OPT 缓存还是 MPC 缓存。
   Group &get(const std::string &group, bool mpc = false);
+  std::vector<float> link_seed(const Group &group, const JointMap &state,
+                               const std::vector<float> &start, const std::vector<float> &goals) const;
+  std::map<std::string, Transform> clearance_ik_targets(
+      const Group &group, const JointMap &state,
+      const std::map<std::string, Transform> &targets) const;
+  bool rigid_tool_obstructed(const Group &group, const JointMap &state,
+                             const std::map<std::string, Transform> &targets, double margin) const;
+  bool near_obstacle(const Group &group, const JointMap &state) const;
+  void try_clearance_opt(Group &group, const JointMap &state,
+                         const std::map<std::string, Transform> &targets,
+                         const std::vector<float> &joint_goal, bool prefer_tool_upright, PlanResult &result);
+  std::string missing_paired_group() const;
+  void try_paired_opt(const JointMap &state, const std::vector<double> &joint_goal,
+                      const std::map<std::string, Transform> &pose_goals,
+                      bool prefer_tool_upright, PlanResult &result, bool single_pass = false);
   // 按该组活动关节顺序提取位置。关节缺失或数值非有限时抛异常。
   std::vector<float> positions(const Group &group, const JointMap &state) const;
+  struct IkScreen {
+    size_t passed = 0;
+    int checked = 0, wrist_rejections = 0, fcl_rejections = 0;
+    std::string first_wrist_failure, first_collision;
+  };
+  void collect_ik(const Group &group, const JointMap &state, const std::vector<uint8_t> &flags,
+                  const std::vector<float> &solutions, bool collision, bool first_only,
+                  std::vector<std::vector<float>> &candidates, IkScreen &stats,
+                  const std::vector<std::vector<float>> *tried = nullptr) const;
+  enum class UprightMode { Automatic, Preferred, Relaxed, Off };
   // 上传工具位置和姿态，用 GPU FK 补齐未指定的工具，并更新工具竖直偏好。
   bool fill_targets(Group &group, const JointMap &state,
-                    const std::map<std::string, Transform> &targets, bool prefer_tool_upright = false);
+                    const std::map<std::string, Transform> &targets,
+                    UprightMode mode = UprightMode::Automatic);
   // 对一组候选关节目标做轨迹优化。pose 为真时目标来自笛卡尔逆解。
-  // allow_graph 控制是否允许 RRT/PRM 回退，PRM 路径细化时关闭。
-  enum class CandidateValidation { DenseGpu, MeshEndpoints, MeshAlongPath };
+  // 仅顶层求解可扩展候选或按配置进入图搜索，内部子段不递归。
+  enum class CandidateValidation { DenseGpu, MeshEndpoints, MeshAlongPath, ReturnSegment };
   PlanResult solve(Group &group, const JointMap &state,
                    const std::vector<std::vector<float>> &goals, int attempts, bool pose,
-                   bool allow_graph = true, bool rrt_on_first_attempt = false,
+                   bool primary_solve = true, bool rrt_on_first_attempt = false,
                    CandidateValidation validation = CandidateValidation::DenseGpu,
-                   bool upright_preference_active = false);
+                   bool upright_preference_active = false, const std::vector<float> *guide = nullptr,
+                   bool c2_only = false);
   // 失败时读取 IK 候选误差及碰撞代价。各项最小值独立统计。
   std::string ik_failure_detail(const Group &group, size_t candidates,
                                 bool collision_checked) const;
@@ -269,6 +315,9 @@ class NativePlanner {
   // 一批关节样本的 GPU 碰撞和限位检查，全部通过才返回真。
   bool gpu_valid(Group &group, const std::vector<std::vector<float>> &samples,
                  size_t *first_violation = nullptr, bool environment = true);
+  std::vector<uint8_t> gpu_violations(Group &group, const float *rows, int count, bool environment);
+  std::vector<uint8_t> gpu_violations(Group &group, const std::vector<std::vector<float>> &samples,
+                                      bool environment = true);
   // 批量检查 PRM 静止状态，返回与输入顺序相同的违规标志，0 表示通过。
   std::vector<uint8_t> configuration_violations(
       Group &group, const std::vector<std::vector<float>> &samples);
@@ -276,7 +325,7 @@ class NativePlanner {
                                            const std::vector<float> &position);
   // 轨迹优化失败时用 PRM 找一条关节路径，再交给优化器。
   PlanResult plan_prm(Group &group, const JointMap &state, const std::vector<float> &target,
-                      bool mesh_along_path);
+                      const std::vector<std::vector<std::vector<float>>> &rrt_paths);
 
   RobotModel &robot_;    // 名义模型和 FCL，不拥有
   std::string artifacts_;  // AOT 产物根目录，按规划组、求解角色和控制点数索引
@@ -286,6 +335,14 @@ class NativePlanner {
   Payloads payloads_;
   std::optional<curobo::robot::ObstacleHandle> world_;  // 当前点云障碍在场景中的句柄
   std::vector<Point> world_points_;  // 写入当前碰撞场景的基座系障碍点
+  struct CloudSurface {
+    std::vector<Point> points;
+    double pitch = 0.;
+    curobo::robot::Mesh mesh;
+  };
+  // The frozen cloud and its object-excluded counterpart alternate at handoff.
+  std::array<CloudSurface, 2> surfaces_;
+  std::vector<Eigen::Vector3d> probe_voxels_;  // FCL 体素中心按 X 排序，用于连杆局部查询
   double world_pitch_ = 0.;  // 上次写入点云场景的体素边长，米
   std::string world_mode_;  // 当前点云场景表示，mesh 或 voxel
   Eigen::Vector3d world_center_ = Eigen::Vector3d::Zero();  // ESDF 中心，基座系米

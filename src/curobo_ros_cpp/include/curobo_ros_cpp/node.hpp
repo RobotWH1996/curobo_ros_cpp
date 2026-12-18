@@ -3,9 +3,11 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <curobo_ros_interfaces/action/close_lever.hpp>
+#include <curobo_ros_interfaces/action/dual_lever.hpp>
 #include <curobo_ros_interfaces/action/dual_pick.hpp>
 #include <curobo_ros_interfaces/action/dual_place.hpp>
 #include <curobo_ros_interfaces/action/follow_mpc.hpp>
+#include <curobo_ros_interfaces/action/handoff.hpp>
 #include <curobo_ros_interfaces/action/pick.hpp>
 #include <curobo_ros_interfaces/action/pick_place.hpp>
 #include <curobo_ros_interfaces/action/place.hpp>
@@ -17,9 +19,11 @@
 #include <curobo_ros_interfaces/srv/plan_pose_goal.hpp>
 #include <moveit_msgs/msg/display_trajectory.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,11 +66,56 @@ struct TaskResult {
   bool success = false;               // 规划完成，且启用执行时控制器也成功完成
   bool execution_requested = false;   // 本模式是否会把轨迹交给控制器
   bool execution_completed = false;   // 手臂及夹爪目标全部执行成功后置真
+  bool trajectory_published = false;  // 已开始向执行桥接发布，失败后不能自动重试
+  std::shared_ptr<const WorldState> handoff_scene;  // 前段实际规划用过的碰撞场景
   std::string message;                // 成功或失败原因
   std::string stage;                  // 失败时所在阶段；成功时是最后阶段
   Trajectory trajectory;              // 时间对齐的全身轨迹，含夹爪
   std::vector<Trajectory> trajectories;          // 按阶段拆开的轨迹，时间从各段起点算
   std::vector<std::string> trajectory_stages;    // 与 trajectories 一一对应的阶段名
+};
+
+// 规划期临时场景可包含已放置物和携物。异常及正常结束都恢复到本次调用前的状态。
+struct RestoreWorld {
+  NativePlanner *planner;
+  rclcpp::Logger logger;
+  Payloads payloads;
+  std::optional<WorldState> world;
+  uint64_t generation = 0;
+  bool payloads_changed = false;
+
+  void capture() {
+    payloads = planner->payloads();
+    world = planner->world_state();
+    generation = planner->world_generation();
+  }
+
+  void set_payloads(const Payloads &value) {
+    payloads_changed = true;
+    planner->set_payloads(value);
+  }
+
+  void keep_payloads() { payloads_changed = false; }
+
+  double finish() noexcept {
+    if (!world) return 0.;
+    auto previous = std::move(world);
+    world.reset();
+    const bool world_changed = planner->world_generation() != generation;
+    if (!payloads_changed && !world_changed) return 0.;
+    const auto started = Clock::now();
+    try {
+      if (payloads_changed) planner->set_payloads(payloads);
+      if (world_changed) planner->restore_world(*previous);
+    } catch (const std::exception &error) {
+      RCLCPP_ERROR(logger, "Failed to restore planning scene: %s", error.what());
+    } catch (...) {
+      RCLCPP_ERROR(logger, "Unknown error restoring planning scene");
+    }
+    return elapsed_ms(started);
+  }
+
+  ~RestoreWorld() { finish(); }
 };
 
 // ROS 规划节点。订阅关节、点云和跟随目标，对外提供 IK、规划服务及抓放和 MPC Action。
@@ -125,12 +174,19 @@ class PlanningNode : public rclcpp::Node {
   // 执行抓取、放置或组合任务。至少提供 pick 或 place 其中一个。
   // timeout 是整任务预算，单位秒。started 使用单调时钟，并可包含进入求解器前的排队时间。
   // cancelled 查询取消状态，feedback 接收阶段与状态信息。启用执行时等待控制器结果。
+  struct PickHandoff {
+    JointMap start;
+    std::map<std::string, PlanResult> segments;
+    std::optional<Transform> prepick;  // 预规划采用的预抓取位姿
+    std::shared_ptr<const WorldState> scene;
+    std::function<void()> before_dispatch;
+  };
   TaskResult manipulate(
       const interfaces::msg::PickTask *pick, const interfaces::msg::PlaceTask *place,
       double timeout, const std::function<bool()> &cancelled,
       const std::function<void(const std::string &, const std::string &)> &feedback,
       Clock::time_point started = Clock::now(), const std::string &task_id = {},
-      bool stop_at_pick = false);
+      bool stop_at_pick = false, PickHandoff *handoff = nullptr, bool replay = false);
 
   std::unique_ptr<RobotModel> robot;       // 名义模型和 FCL
   std::unique_ptr<NativePlanner> planner;  // GPU 求解器
@@ -144,20 +200,48 @@ class PlanningNode : public rclcpp::Node {
   TaskResult move_lever(
       const interfaces::action::CloseLever::Goal &goal, const std::string &task_id,
       const std::function<bool()> &stopped,
+      const std::function<void(const std::string &, const std::string &)> &feedback,
+      const JointMap *predicted_start = nullptr, const TaskResult *prepared_path = nullptr,
+      const WorldState *handoff_scene = nullptr,
+      const std::function<void()> &before_dispatch = {});
+  TaskResult move_lever_for_group(
+      const std::string &group, const interfaces::action::CloseLever::Goal &goal,
+      const std::string &task_id, const std::function<bool()> &stopped,
+      const std::function<void(const std::string &, const std::string &)> &feedback,
+      const JointMap *predicted_start = nullptr, const TaskResult *prepared_path = nullptr,
+      const WorldState *handoff_scene = nullptr,
+      const std::function<void()> &before_dispatch = {},
+      const JointMap *coordinated_start = nullptr,
+      std::optional<double> coordinated_partner_grip = std::nullopt);
+  struct PreparedHandoff;
+  interfaces::action::DualLever::Result dual_lever(
+      const interfaces::action::DualLever::Goal &goal, const std::string &task_id,
+      const std::function<bool()> &stopped,
+      const std::function<void(const std::string &, const std::string &, const std::string &)> &feedback,
+      const PreparedHandoff *prepared = nullptr);
+  interfaces::action::Handoff::Result run_handoff(
+      const interfaces::action::Handoff::Goal &goal, const std::string &task_id, double timeout,
+      Clock::time_point started, const std::function<bool()> &cancelled,
       const std::function<void(const std::string &, const std::string &)> &feedback);
+  void observe_handoff_bridge(const std_msgs::msg::String &message);
+  std::string require_handoff_complete(const std::string &parent, const std::function<bool()> &stopped,
+                                       const std::string &session = {});
   interfaces::action::DualPick::Result dual_pick(
       const interfaces::action::DualPick::Goal &goal, const std::string &task_id,
-      const std::function<bool()> &stopped,
-      const std::function<void(const std::string &, const std::string &, const std::string &)> &feedback);
+      Clock::time_point started, const std::function<bool()> &stopped,
+      const std::function<void(const std::string &, const std::string &, const std::string &)> &feedback,
+      PreparedHandoff *prepared = nullptr);
   interfaces::action::DualPlace::Result dual_place(
       const interfaces::action::DualPlace::Goal &goal, const std::string &task_id,
-      const std::function<bool()> &stopped,
+      Clock::time_point started, const std::function<bool()> &stopped,
       const std::function<void(const std::string &, const std::string &, const std::string &)> &feedback);
-  sensor_msgs::msg::PointCloud2::ConstSharedPtr select_cloud(CloudFreshness freshness,
-                                                            bool require_cloud);
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr select_cloud(
+      CloudFreshness freshness, bool require_cloud);
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr select_scene_cloud(
+      const builtin_interfaces::msg::Time &stamp);
   const PreparedCloud &prepare_world(const std::string &group,
                                      const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud,
-                                     bool silent = false);
+                                     CloudFreshness freshness, bool silent = false);
   struct CloudPreparation {
     PreparedCloud cloud;
     Clock::time_point started;
@@ -167,7 +251,7 @@ class PlanningNode : public rclcpp::Node {
   };
   std::optional<CloudPreparation> prepare_world_cloud(
       const std::string &group, const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud,
-      const Payloads &held, bool silent);
+      const Payloads &held, bool silent, CloudFreshness freshness = CloudFreshness::Latest);
   const PreparedCloud &commit_world_cloud(
       const std::string &group, const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud,
       CloudPreparation candidate, bool silent);
@@ -226,6 +310,7 @@ class PlanningNode : public rclcpp::Node {
   };
   ServiceLock try_lock_service();
   void record_held_payloads(Payloads payloads, const std::function<void()> &publish_block = {});
+  void include_recent_placement(const JointMap &start, RestoreWorld &restore);
   std::string held_payload_status() const;
   void notify_prewarm();
   void clear_busy();
@@ -247,6 +332,8 @@ class PlanningNode : public rclcpp::Node {
   std::set<std::string> planning_joints_;  // 需要实测的规划关节和碰撞连杆的关节依赖
   sensor_msgs::msg::PointCloud2::SharedPtr cloud_;  // 最新点云，可为空
   Clock::time_point cloud_time_;           // 收到点云的本机时间
+  std::map<int64_t, sensor_msgs::msg::PointCloud2::ConstSharedPtr> scene_cloud_history_;
+  size_t scene_cloud_history_bytes_ = 0;  // 仅在 input_mutex_ 下访问
   interfaces::msg::MpcTarget::SharedPtr target_;    // 最新 MPC 目标
   Clock::time_point target_time_;          // 收到 MPC 目标的本机时间
   // 本体过滤的输入、被删点和环境点，仅在观察或启用过滤时创建。
@@ -257,9 +344,12 @@ class PlanningNode : public rclcpp::Node {
   PreparedCloud cached_cloud_;             // 上一帧已经写进求解器的点云
   std::filesystem::path held_state_file_;
   Payloads held_payloads_;
+  JointMap release_endpoint_;
+  Payloads released_objects_;
   std::optional<int64_t> payload_change_stamp_;
   std::map<std::string, std::set<std::string>> payload_pose_joints_;
   std::string cached_group_;               // 生成 cached_cloud_ 时的规划组
+  std::optional<CloudPreparation> paired_cloud_;  // Same capture and cache generation, both-arm self mask.
   std::string cached_mode_;                // 生成 GPU 场景时的碰撞表示
   sensor_msgs::msg::PointCloud2::ConstSharedPtr cached_message_;
   bool cached_aligned_ = false;            // 临时保留的未过滤点云等待历史状态后重新处理
@@ -273,11 +363,48 @@ class PlanningNode : public rclcpp::Node {
   std::vector<std::shared_ptr<void>> actions_;  // 类型擦除后的动作服务器
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;  // 关节反馈
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;  // 场景点云
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr static_cloud_sub_;
   rclcpp::Subscription<interfaces::msg::MpcTarget>::SharedPtr target_sub_;  // 跟随目标
   rclcpp::Publisher<interfaces::msg::TrajectoryBlock>::SharedPtr block_pub_;
   rclcpp::Subscription<interfaces::msg::TrajectoryBlock>::SharedPtr block_cancel_sub_;
   std::mutex block_cancel_mutex_;
   std::string block_cancel_task_id_;
+  static constexpr uint8_t prepare_dual_pick = 4, prepare_dual_close = 5;
+  struct HandoffParent {
+    std::string task_id;
+    uint8_t next_operation;
+    std::vector<std::string> joints;
+    std::vector<double> positions;
+    std::shared_ptr<const WorldState> scene;
+  };
+  struct PreparedHandoff {
+    std::optional<interfaces::action::Handoff::Goal> left;
+    Trajectory dual_path;
+    Payloads dual_payloads;
+    std::vector<double> home;
+    std::string plan_id;
+    std::string predecessor_task_id;
+    Clock::time_point ready;
+    interfaces::msg::PickTask pick_goal;
+    std::optional<PickHandoff> pick;
+    interfaces::action::CloseLever::Goal close_goal;
+    std::optional<TaskResult> close;
+    JointMap start;
+    std::shared_ptr<const WorldState> scene;
+  };
+  // Accessed under operation; a subsequent normal Action invalidates the reservation.
+  std::optional<HandoffParent> handoff_parent_;
+  std::optional<PreparedHandoff> prepared_handoff_;
+  struct HandoffBridgeStatus {
+    std::string session;
+    std::string completed_task;
+    int64_t stamp_ns = 0;
+    Clock::time_point received{};
+  };
+  std::mutex handoff_bridge_mutex_;
+  std::condition_variable handoff_bridge_ready_;
+  HandoffBridgeStatus handoff_bridge_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr handoff_bridge_sub_;
   rclcpp::Publisher<Trajectory>::SharedPtr trajectory_pub_;  // 规划出的关节轨迹
   rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr display_pub_;  // RViz 轨迹预览
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;  // 末端折线

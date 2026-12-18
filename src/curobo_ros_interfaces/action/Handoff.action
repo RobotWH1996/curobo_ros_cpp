@@ -1,0 +1,25 @@
+# Plan a following action while the previous trajectory is executing.
+uint8 PREPARE_PICK=1
+uint8 PREPARE_CLOSE=2
+uint8 COMMIT=3
+uint8 operation
+string plan_id
+string predecessor_task_id
+sensor_msgs/JointState expected_endpoint
+curobo_ros_interfaces/PickTask pick
+geometry_msgs/PoseStamped contact_start
+geometry_msgs/Point pivot
+float64 sweep_rad
+geometry_msgs/Vector3 contact_in_ee
+float64 gripper_position
+float64 timeout
+---
+bool success
+# True if dispatch was attempted; a failed response must not be retried blindly.
+bool published
+string message
+string stage
+trajectory_msgs/JointTrajectory trajectory
+---
+string stage
+string message

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
 workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
-curobo_source="${CUROBO_SOURCE_DIR:-${HOME}/wh/curobo}"
+curobo_source="${CUROBO_SOURCE_DIR:-$(dirname -- "$workspace_dir")/curobo}"
 warp_directory="${WARP_PACKAGE_DIRECTORY:-$curobo_source/.venv/lib/python3.10/site-packages/warp}"
 cmake -S "$curobo_source/cpp_runtime/robot" -B "$workspace_dir/build/native" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="${CUROBO_CUDA_ARCH:-87}" \

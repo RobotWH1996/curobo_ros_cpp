@@ -4,6 +4,7 @@ project(curobo_ros_interfaces)
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(trajectory_msgs REQUIRED)
 
@@ -18,6 +19,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/DualPlace.action"
   "action/Place.action"
   "action/CloseLever.action"
+  "msg/LeverTask.msg"
+  "action/DualLever.action"
+  "action/Handoff.action"
   "action/PickPlace.action"
   "msg/TrajectoryBlock.msg"
   "msg/JointWaypoint.msg"
@@ -28,7 +32,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/PlanPoseGoal.srv"
   "srv/ComputeIK.srv"
   "action/FollowMpc.action"
-  DEPENDENCIES geometry_msgs std_msgs trajectory_msgs action_msgs
+  DEPENDENCIES geometry_msgs sensor_msgs std_msgs trajectory_msgs action_msgs
 )
 
 ament_export_dependencies(rosidl_default_runtime)

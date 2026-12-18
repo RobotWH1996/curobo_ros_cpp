@@ -2,7 +2,9 @@
 // 采样、拼接、重定时和校验关节轨迹，生成夹爪动作。
 #include "curobo_ros_cpp/trajectory.hpp"
 #include <algorithm>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -137,6 +139,84 @@ const TrajectorySample &TrajectorySampler::sample(double time) {
 TrajectorySample sample_trajectory(const Trajectory &tr, double time) {
   return TrajectorySampler(tr).sample(time);
 }
+// Time-scale each input without changing its joint path. Sample both at the same knots.
+// Collapse nearly coincident knots, where subtraction of adjacent positions makes the
+// derivatives of the reconstructed quintic numerically unstable.
+Trajectory synchronized_phase(const std::array<const Trajectory *, 2> &inputs,
+                              const std::array<std::vector<std::string>, 2> &arms,
+                              const JointMap &initial) {
+  std::array<std::optional<Trajectory>, 2> paths;
+  double total = 0.;
+  for (size_t arm = 0; arm < paths.size(); ++arm) {
+    if (inputs[arm]) {
+      paths[arm] = select_joints(*inputs[arm], arms[arm]);
+      const auto &points = paths[arm]->points;
+      if (points.size() < 2 || seconds(points.front().time_from_start) != 0. ||
+          seconds(points.back().time_from_start) <= 0.)
+        throw std::runtime_error("invalid arm phase clock");
+      total = std::max(total, seconds(points.back().time_from_start));
+    }
+  }
+  if (!(total > 0. && total <= 600.)) throw std::runtime_error("invalid synchronized arm duration");
+
+  std::vector<double> knots;
+  std::array<std::optional<TrajectorySampler>, 2> samplers;
+  for (size_t arm = 0; arm < paths.size(); ++arm) {
+    if (paths[arm]) {
+      auto &path = *paths[arm];
+      stretch_trajectory(path, total / seconds(path.points.back().time_from_start));
+      for (const auto &point : path.points) knots.push_back(seconds(point.time_from_start));
+      samplers[arm].emplace(path);
+    }
+  }
+  std::sort(knots.begin(), knots.end());
+  constexpr double knot_spacing = .002;
+  std::vector<double> times{0.};
+  for (const double knot : knots)
+    if (knot - times.back() >= knot_spacing && total - knot >= knot_spacing)
+      times.push_back(knot);
+  times.push_back(total);
+
+  Trajectory result;
+  for (const auto &arm : arms) result.joint_names.insert(result.joint_names.end(), arm.begin(), arm.end());
+  for (const double time : times) {
+    trajectory_msgs::msg::JointTrajectoryPoint point;
+    point.time_from_start = duration(time);
+    for (size_t arm = 0; arm < arms.size(); ++arm) {
+      if (samplers[arm]) {
+        const auto &value = samplers[arm]->sample(time);
+        point.positions.insert(point.positions.end(), value.position.data(),
+                               value.position.data() + value.position.size());
+        point.velocities.insert(point.velocities.end(), value.velocity.data(),
+                                value.velocity.data() + value.velocity.size());
+        point.accelerations.insert(point.accelerations.end(), value.acceleration.data(),
+                                   value.acceleration.data() + value.acceleration.size());
+      } else {
+        for (const auto &joint : arms[arm]) point.positions.push_back(initial.at(joint));
+        point.velocities.insert(point.velocities.end(), arms[arm].size(), 0.);
+        point.accelerations.insert(point.accelerations.end(), arms[arm].size(), 0.);
+      }
+    }
+    result.points.push_back(std::move(point));
+  }
+
+  // Coalescing timestamps must not change the contact path beyond solver precision.
+  TrajectorySampler combined(result);
+  size_t offset = 0;
+  for (size_t arm = 0; arm < arms.size(); ++arm) {
+    if (paths[arm]) {
+      for (const auto &point : paths[arm]->points) {
+        const auto &value = combined.sample(seconds(point.time_from_start));
+        for (size_t j = 0; j < arms[arm].size(); ++j)
+          if (std::abs(value.position[offset + j] - point.positions[j]) > 1e-6)
+            throw std::runtime_error("synchronized trajectory deviates from source arm path");
+      }
+    }
+    offset += arms[arm].size();
+  }
+  return result;
+}
+
 // 各段关节名必须一致，时间按上一段终点顺延。
 Trajectory concatenate(const std::vector<Trajectory> &segments) {
   Trajectory result;
@@ -341,19 +421,22 @@ void sample_dynamics(const Trajectory &tr, const std::vector<std::string> &arm,
   const auto selected = columns(tr, arm);
   const auto end = seconds(tr.points.back().time_from_start);
   const auto count = std::max<size_t>(2, static_cast<size_t>(std::ceil(end / step)) + 1);
-  std::vector<double> times;
-  times.reserve(tr.points.size() + count);
-  for (const auto &entry : tr.points) times.push_back(seconds(entry.time_from_start));
-  for (size_t i = 0; i < count; ++i) times.push_back(end * i / (count - 1));
-  std::sort(times.begin(), times.end());
-  times.erase(std::unique(times.begin(), times.end()), times.end());
   std::vector<JointPoly> polys;
   size_t seg = 0;
   const size_t last_seg = tr.points.size() - 2;
   double seg_start = seconds(tr.points[0].time_from_start);
   double seg_end = seconds(tr.points[1].time_from_start);
   selected_segment_polys(tr.points[0], tr.points[1], seg_end - seg_start, selected, polys);
-  for (const double time : times) {
+  // Both clocks are ordered. Merge them without allocating or sorting a
+  // sample table, keeping each original knot and uniform instant.
+  size_t knot = 0, tick = 0;
+  while (knot < tr.points.size() || tick < count) {
+    const auto inf = std::numeric_limits<double>::infinity();
+    const double t1 = knot < tr.points.size() ? seconds(tr.points[knot].time_from_start) : inf;
+    const double t2 = tick < count ? end * tick / (count - 1) : inf;
+    const double time = std::min(t1, t2);
+    if (time == t1) ++knot;
+    if (time == t2) ++tick;
     while (seg < last_seg && time >= seg_end) {
       ++seg;
       seg_start = seg_end;
@@ -525,6 +608,15 @@ BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
                                      const std::vector<std::string> &arm,
                                      const DynamicLimits &limits,
                                      const std::vector<bool> &contacts) {
+  return blend_trajectories(segments, arm, limits, contacts, 1.);
+}
+
+BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
+                                     const std::vector<std::string> &arm,
+                                     const DynamicLimits &limits,
+                                     const std::vector<bool> &contacts, double window_scale) {
+  if (!(window_scale > 0. && window_scale <= 1.))
+    throw std::invalid_argument("blend window scale outside (0, 1]");
   auto source = concatenate(segments);
   check_time(source);
   const auto selected = columns(source, arm);
@@ -545,6 +637,7 @@ BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
     for (auto column : selected) squared += value.velocity[column] * value.velocity[column];
     return std::sqrt(squared);
   };
+  constexpr double min_via_speed = 1e-5;
   TrajectorySampler source_sampler(source);
   for (size_t boundary = 1; boundary + 1 < boundaries.size(); ++boundary) {
     const double center = boundaries[boundary];
@@ -565,24 +658,43 @@ BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
     }
     if (left.empty() || right.empty()) continue;
     auto before = std::find_if(left.rbegin(), left.rend(), [&](const auto &sample) {
-      return sample.second >= std::max(.45 * max_left, 1e-5);
+      return sample.second >= std::max(.45 * max_left, min_via_speed);
     });
     auto after = std::find_if(right.begin(), right.end(), [&](const auto &sample) {
-      return sample.second >= std::max(.45 * max_right, 1e-5);
+      return sample.second >= std::max(.45 * max_right, min_via_speed);
     });
-    if (before == left.rend() || after == right.end()) continue;
-    const double l = before->first, r = after->first;
+    // Graph routes stop at their stored knots, but move between them.
+    // Sample only the adjacent interval when the knot search finds no moving sample.
+    const auto inside = [&](double neighbor) {
+      const double near = center + .25 * (neighbor - center);
+      if (speed(source_sampler.sample(near)) >= min_via_speed) return near;
+      return center + .5 * (neighbor - center);
+    };
+    const auto narrow = [&](double t, const auto &knots) {
+      if (window_scale == 1.) return t;
+      const double edge = center + window_scale * (t - center);
+      // A window edge one ROS clock tick from a source knot creates a
+      // spurious jerk peak after rounding. Snap only the synthetic edge.
+      for (const auto &knot : knots)
+        if (std::llround(std::abs(edge - knot.first) * 1e9) <= 1) return knot.first;
+      return edge;
+    };
+    const double l = narrow(before == left.rend() ? inside(left.back().first) : before->first, left);
+    const double r = narrow(after == right.end() ? inside(right.front().first) : after->first, right);
     if (!windows.empty() && l < windows.back().right - 1e-8) continue;
     auto first = source_sampler.sample(l);
     auto middle = source_sampler.sample(center);
     auto last = source_sampler.sample(r);
+    // A narrow window also needs a smaller approach tangent to avoid
+    // overshooting the contact axis between the seam and the outer knots.
+    const double pace = std::min(speed(first), speed(last)) * window_scale * window_scale;
+    if (pace < min_via_speed) continue;
     Eigen::VectorXd incoming = middle.position - first.position,
                     outgoing = last.position - middle.position;
     const double dl = incoming.norm(), dr = outgoing.norm();
     if (std::min(dl, dr) < 1e-7) continue;
     incoming /= dl;
     outgoing /= dr;
-    const double pace = std::min(speed(first), speed(last));
     Eigen::VectorXd direction = incoming + outgoing;
     if (contacts.size() == segments.size()) {
       if (contacts[boundary] && !contacts[boundary - 1])
@@ -680,8 +792,8 @@ BlendedTrajectory blend_trajectories(const std::vector<Trajectory> &segments,
   std::vector<double> mapped_boundaries;
   for (double boundary : boundaries) mapped_boundaries.push_back(clock(map_time(boundary))[0]);
   for (size_t i = 1; i + 1 < mapped_boundaries.size(); ++i)
-    if (speed(sample_trajectory(result, mapped_boundaries[i])) < 1e-5)
-      throw std::runtime_error("via waypoint cannot be passed continuously");
+    if (speed(sample_trajectory(result, mapped_boundaries[i])) < min_via_speed)
+      throw TrajectoryCandidateRejected("via waypoint cannot be passed continuously");
   validate_dynamics(result, arm, limits);
   return {std::move(result), std::move(mapped_boundaries)};
 }

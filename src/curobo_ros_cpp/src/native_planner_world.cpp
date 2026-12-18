@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // 构建碰撞场景，处理点云、静态障碍、放置物及携物状态。
 #include "curobo_ros_cpp/detail/native_planner_group.hpp"
+#include "curobo_ros_cpp/detail/payload_spheres.hpp"
+#include "curobo_ros_cpp/detail/cloud_passage.hpp"
 #include <algorithm>
 #include <cmath>
+#include <rclcpp/rclcpp.hpp>
 
 namespace curobo_ros_cpp {
 namespace {
@@ -84,15 +87,48 @@ void NativePlanner::load_static_scene(const std::string &file) {
 }
 // 放下的物体留在场景里，直到本任务结束被恢复。
 void NativePlanner::add_placed_object(const Transform &pose, const Eigen::Vector3d &size) {
-  curobo::robot::Cuboid box;
-  box.name = "placed_" + std::to_string(placed_boxes_.size());
-  box.pose = native_pose(pose);
-  for (int i = 0; i < 3; ++i) box.dimensions[i] = size[i];
-  if (placed_boxes_.size() >= max_placed_objects ||
-      static_boxes_.size() + placed_boxes_.size() >= static_cast<size_t>(scene_->config().max_cuboids))
+  Payload object;
+  object.source_pose = pose;
+  object.size = size;
+  add_placed_objects({object});
+}
+void NativePlanner::add_placed_objects(const Payloads &objects) {
+  if (objects.empty()) return;
+  const auto total = placed_boxes_.size() + objects.size();
+  if (total > max_placed_objects ||
+      static_boxes_.size() + total > static_cast<size_t>(scene_->config().max_cuboids))
     throw std::runtime_error("placed object capacity exceeded");
   auto candidate = world_state();
-  candidate.placed.push_back(std::move(box));
+  for (const auto &object : objects) {
+    auto &box = candidate.placed.emplace_back();
+    box.name = "placed_" + std::to_string(candidate.placed.size() - 1);
+    box.pose = native_pose(object.source_pose);
+    for (int i = 0; i < 3; ++i) box.dimensions[i] = object.size[i];
+  }
+  // Only cuboids were appended. Keep the live point-cloud mesh on the GPU
+  // and install the union of all boxes and the same voxel centers in FCL.
+  if (world_valid_ && world_ && world_mode_ == "mesh" && static_meshes_.empty() &&
+      static_boxes_.empty() && !probe_voxels_.empty()) {
+    std::vector<Eigen::Vector3d> vertices;
+    std::vector<fcl::Triangle> faces;
+    for (const auto &box : candidate.placed) {
+      const auto mesh = box_mesh(box);
+      const auto transform = native_pose(mesh.pose);
+      const int offset = vertices.size();
+      for (const auto &p : mesh.vertices)
+        vertices.push_back(transform * Eigen::Vector3d(p[0], p[1], p[2]));
+      for (const auto &f : mesh.triangles)
+        faces.emplace_back(f[0] + offset, f[1] + offset, f[2] + offset);
+    }
+    ++world_generation_;
+    world_valid_ = false;
+    for (size_t i = placed_boxes_.size(); i < total; ++i)
+      scene_->add_cuboid(candidate.placed[i]);
+    robot_.set_environment(std::move(vertices), std::move(faces), probe_voxels_, world_pitch_);
+    placed_boxes_ = std::move(candidate.placed);
+    world_valid_ = true;
+    return;
+  }
   rebuild_world(std::move(candidate));
 }
 // 拷贝当前障碍和已放置物体，供任务结束后恢复。
@@ -102,14 +138,13 @@ WorldState NativePlanner::world_state() const {
 }
 // 抓放结束或失败后回到任务开始时的障碍。
 void NativePlanner::restore_world(const WorldState &state) {
+  // A preplanned transfer can resume in the exact same frozen world.
+  // Any placed box or changed point requires a fresh reconstruction.
+  if (world_valid_ && placed_boxes_.empty() && state.placed.empty() &&
+      state.pitch == world_pitch_ && state.mode == world_mode_ &&
+      state.center == world_center_ && state.dimensions == world_dimensions_ &&
+      state.points == world_points_) return;
   rebuild_world(state);
-}
-// 去掉已放置物体并重建场景。
-void NativePlanner::clear_placed_objects() {
-  if (world_valid_ && placed_boxes_.empty()) return;
-  auto candidate = world_state();
-  candidate.placed.clear();
-  rebuild_world(std::move(candidate));
 }
 // 清空点云障碍，静态场景仍然保留。
 void NativePlanner::clear_world() {
@@ -147,7 +182,7 @@ void NativePlanner::rebuild_world(WorldState candidate) {
   for (const auto &box : static_boxes_) add_geometry(box_mesh(box));
   for (const auto &box : candidate.placed) add_geometry(box_mesh(box));
   std::vector<Eigen::Vector3d> fcl_voxels;
-  curobo::robot::Mesh mesh;
+  std::vector<detail::CloudSlab> slabs;
   curobo::robot::VoxelGrid grid;
   if (voxel) {
     const Eigen::Array3d shape = (candidate.dimensions.array() / candidate.pitch - 1e-9).ceil();
@@ -173,8 +208,19 @@ void NativePlanner::rebuild_world(WorldState candidate) {
     grid.voxel_size = candidate.pitch;
     grid.esdf = point_esdf(candidate.points, candidate.center, candidate.dimensions, candidate.pitch);
   } else if (has_points) {
-    mesh = voxel_mesh(candidate.points, candidate.pitch);
     fcl_voxels = voxel_centers(candidate.points, candidate.pitch);
+    const size_t remaining = capacity.max_cuboids - static_boxes_.size() - candidate.placed.size();
+    slabs = detail::cloud_slabs(fcl_voxels, candidate.pitch, remaining);
+    if (slabs.empty()) {
+      const auto matches = [&](const CloudSurface &s) {
+        return s.pitch == candidate.pitch && s.points == candidate.points;
+      };
+      if (!matches(surfaces_.front())) {
+        if (!matches(surfaces_.back()))
+          surfaces_.back() = {candidate.points, candidate.pitch, voxel_mesh(candidate.points, candidate.pitch)};
+        std::swap(surfaces_.front(), surfaces_.back());
+      }
+    }
   }
   // All geometry and capacity checks precede mutation of the active GPU scene.
   scene_->clear();
@@ -184,8 +230,28 @@ void NativePlanner::rebuild_world(WorldState candidate) {
   for (const auto &box : candidate.placed) scene_->add_cuboid(box);
   if (voxel)
     world_ = scene_->add_voxel_grid(grid);
-  else if (has_points)
-    world_ = scene_->add_mesh(mesh);
+  else if (!slabs.empty()) {
+    for (size_t i = 0; i < slabs.size(); ++i) {
+      curobo::robot::Cuboid box;
+      box.name = "cloud_slab_" + std::to_string(i);
+      box.pose.quaternion = {1.f, 0.f, 0.f, 0.f};
+      for (int j = 0; j < 3; ++j) {
+        box.pose.position[j] = slabs[i].center[j];
+        box.dimensions[j] = slabs[i].size[j];
+      }
+      scene_->add_cuboid(box);
+    }
+    RCLCPP_INFO(rclcpp::get_logger("curobo_motion_planning_node"),
+                "【点云通道】%zu 个体素全部由障碍盒覆盖，FCL 保留原体素", fcl_voxels.size());
+  } else if (has_points) {
+    std::vector<std::array<double, 3>> centers;
+    centers.reserve(fcl_voxels.size());
+    for (const auto &p : fcl_voxels) centers.push_back({p.x(), p.y(), p.z()});
+    world_ = scene_->add_voxel_mesh(surfaces_.front().mesh, candidate.pitch, centers);
+  }
+  probe_voxels_ = fcl_voxels;
+  std::sort(probe_voxels_.begin(), probe_voxels_.end(),
+            [](const auto &a, const auto &b) { return a.x() < b.x(); });
   if (faces.empty() && fcl_voxels.empty())
     robot_.clear_environment();
   else
@@ -235,15 +301,8 @@ void NativePlanner::set_payloads(const Payloads &payloads) {
         attachment.object_in_link.quaternion = {
             static_cast<float>(q.w()), static_cast<float>(q.x()), static_cast<float>(q.y()),
             static_cast<float>(q.z())};
-        const auto cell = payload.size / 3.;
-        const float radius = cell.norm() * .5 + .001;
-        for (int x = 0; x < 3; ++x)
-          for (int y = 0; y < 3; ++y)
-            for (int z = 0; z < 3; ++z)
-              attachment.spheres.push_back(
-                  {{static_cast<float>((x - 1) * cell.x()), static_cast<float>((y - 1) * cell.y()),
-                    static_cast<float>((z - 1) * cell.z())},
-                   radius});
+        attachment.spheres = detail::cover_payload_box(
+            payload.size, group.planner->attachment_sphere_capacity(attachment.link_name));
         group.planner->attach_object(attachment);
       }
     }

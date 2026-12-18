@@ -73,9 +73,11 @@ class RobotModel {
   RobotModel(const std::string &urdf, const std::string &robot_yaml,
              const std::string &profile_file, const std::string &config_directory,
              const std::string &geometry_directory,
-             std::optional<double> self_filter_sphere_padding = std::nullopt);
+             std::optional<double> self_filter_sphere_padding = std::nullopt,
+             double environment_clearance_m = 0.);
   ~RobotModel();
   const RobotProfile profile;  // 加载后只读的机器人配置
+  const double environment_clearance_m;  // 仅用于运动连杆和持物到环境的净空
   JointMap defaults;                              // 求解和预热使用的默认关节位置
   std::vector<std::string> full_joint_names;      // 全身独立关节，含双臂和夹爪
   std::set<std::string> required_joint_names;     // 抓放开始前必须收到的反馈关节
@@ -85,6 +87,9 @@ class RobotModel {
   std::map<std::string, Transform> forward(const JointMap &state) const;
   // 该规划组会运动的连杆。另一条手臂和躯干不算在内。
   std::set<std::string> moving_links(const std::string &group) const;
+  // Active ancestors in root-to-link order, excluding locked joints.
+  std::vector<std::string> active_chain(const std::string &link,
+                                        const std::vector<std::string> &active) const;
   // Sources needed to place the moving collision geometry, including mimic sources.
   std::set<std::string> self_filter_joints(const std::string &group, bool spheres,
                                            bool compare) const;
@@ -102,11 +107,14 @@ class RobotModel {
   };
   // 并行批量 FCL 检查。active_joints 为每个样本覆盖的关节名，samples 为扁平数组（N * active_joints.size()）。
   // 返回最早（最小 sample_index）发生的碰撞，无碰撞时返回空。
+  // 独立构型筛选传入 per_sample 时检查全部输入，结果顺序与输入一致。
   std::optional<BatchCollision> check_batch(
       const JointMap &base_state, const std::vector<std::string> &active_joints,
       const std::vector<double> &samples, const std::string &group,
       bool environment = true, bool contact = false,
-      const Payloads &payloads = {}, const Payloads &grasp_targets = {}) const;
+      const Payloads &payloads = {}, const Payloads &grasp_targets = {},
+      bool check_static_geometry = false,
+      std::vector<std::optional<Collision>> *per_sample = nullptr) const;
   // 返回与输入点一一对应的本体掩码，真表示落入运动连杆的膨胀几何。
   // padding 为膨胀距离，budget_ms 为处理预算。超时时保留已算掩码，未检查项为假。
   std::vector<bool> self_mask(const std::vector<Point> &points, const JointMap &state,
@@ -125,6 +133,10 @@ class RobotModel {
   void clear_environment();
   // 该规划组工具连杆在基座系的位姿。
   Transform tool(const JointMap &state, const std::string &group) const;
+  // Positive values certify an unreachable wrist even with both pose tolerances.
+  std::optional<double> reach_excess(const std::string &arm, const std::vector<std::string> &active,
+                                     const std::map<std::string, Transform> &poses,
+                                     const Transform &goal, double position_tol, double angle_tol) const;
   std::set<std::string> tool_feedback_joints(const std::string &group) const;
   // 用行程、关节范围和速度上限估算五次夹爪插补时长，单位秒。
   // 位置几乎相同时返回零，查不到关节或限位非法时抛异常。
@@ -190,7 +202,7 @@ class RobotModel {
   void ensure_environment_locked(bool environment) const;
   std::vector<double> pack_joint_values(const JointMap &state) const;
   void forward_indexed(const std::vector<double> &joint_values,
-                       std::vector<Transform> &poses) const;
+                       std::vector<Transform> &poses, const std::vector<CompiledJoint> &joints) const;
   // 读取关节位置。mimic 关节按 URDF 公式换算，并用 visited 防止循环引用。
   double joint_value(const std::string &name, const JointMap &values,
                      std::set<std::string> &visited) const;

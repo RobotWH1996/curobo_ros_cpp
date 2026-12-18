@@ -42,8 +42,90 @@ bool intersects(fcl::CollisionObjectd &first, fcl::CollisionObjectd &second) {
   fcl::CollisionResultd result;
   return fcl::collide(&first, &second, fcl::CollisionRequestd(), result) > 0;
 }
+// Prove a lower bound on separation by expanding B's OBBs in A's frame.
+// If even a leaf pair is inconclusive, use the usual exact mesh test.
+bool separated(const fcl::BVHModel<fcl::OBBRSSd> &a, int ia,
+               const fcl::BVHModel<fcl::OBBRSSd> &b, int ib,
+               const Eigen::Matrix3d &rotation, const Eigen::Vector3d &translation,
+               double margin) {
+  const auto &u = a.getBV(ia);
+  const auto &v = b.getBV(ib);
+  auto expanded = v.bv.obb;
+  expanded.extent.array() += margin;
+  if (!fcl::overlap(rotation, translation, u.bv.obb, expanded)) return true;
+  if (u.isLeaf() && v.isLeaf()) return false;
+  if (!u.isLeaf() && (v.isLeaf() || u.bv.obb.extent.squaredNorm() > v.bv.obb.extent.squaredNorm()))
+    return separated(a, u.leftChild(), b, ib, rotation, translation, margin) &&
+           separated(a, u.rightChild(), b, ib, rotation, translation, margin);
+  return separated(a, ia, b, v.leftChild(), rotation, translation, margin) &&
+         separated(a, ia, b, v.rightChild(), rotation, translation, margin);
+}
+
+// Valid only for one object pair in one batch worker.
+struct GapWitness {
+  fcl::Transform3d pose;
+  double spare = 0.;
+};
+
+// The norm of an affine displacement is convex. Its maximum over the local
+// bounding box is attained at a corner, even for coupled wrist rotations.
+bool inside_gap(const GapWitness &gap, const Transform &relative, const MeshGeometry &mesh) {
+  const Eigen::Matrix3d d = relative.linear() - gap.pose.linear();
+  const Eigen::Vector3d t = relative.translation() - gap.pose.translation();
+  const Eigen::Vector3d base = t + d * mesh.lower;
+  const Eigen::Matrix3d span = d * (mesh.upper - mesh.lower).asDiagonal();
+  const double bound = gap.spare * gap.spare;
+  for (int j = 0; j < 4; ++j) {
+    Eigen::Vector3d v = base;
+    if (j & 1) v += span.col(0);
+    if (j & 2) v += span.col(1);
+    if (!(v.squaredNorm() < bound && (v + span.col(2)).squaredNorm() < bound)) return false;
+  }
+  return true;
+}
+
+bool environment_hit(fcl::CollisionObjectd &object, fcl::CollisionObjectd &obstacle, double margin,
+                     GapWitness *prior = nullptr) {
+  const auto &a = object.getAABB();
+  const auto &b = obstacle.getAABB();
+  if (a.overlap(b) && intersects(object, obstacle)) return true;
+  if (margin == 0. || a.distance(b) > margin) return false;
+  if (prior && prior->spare > 0.) {
+    // ||(R2-R1)x + t2-t1|| <= ||R2-R1||_F * max||x|| + ||t2-t1||.
+    // Use displacement from the last actual distance query, never a chain of estimates.
+    const auto &geometry = *object.collisionGeometry();
+    const double radius = geometry.aabb_center.norm() + geometry.aabb_radius;
+    const auto &pose = object.getTransform();
+    const double bound = (pose.translation() - prior->pose.translation()).norm() +
+                         radius * (pose.linear() - prior->pose.linear()).norm();
+    if (bound < prior->spare) return false;
+  }
+  fcl::DistanceResultd result;
+  fcl::distance(&object, &obstacle, fcl::DistanceRequestd(), result);
+  if (!std::isfinite(result.min_distance) || result.min_distance == std::numeric_limits<double>::max() ||
+      result.min_distance <= margin) return true;
+  if (prior) {
+    prior->pose = object.getTransform();
+    prior->spare = result.min_distance - margin - 1e-6;
+  }
+  return false;
+}
+
 bool intersects_manager(fcl::CollisionObjectd &object,
-                        fcl::DynamicAABBTreeCollisionManagerd &manager) {
+                        fcl::DynamicAABBTreeCollisionManagerd &manager, double margin) {
+  if (margin > 0.) {
+    // Keep the search bounded by the requested gap. No changes to voxel
+    // occupancy, robot spheres, payload dimensions or self-collision masks.
+    struct Query { double gap; bool hit; } query{margin, false};
+    manager.distance(&object, &query, [](fcl::CollisionObjectd *a, fcl::CollisionObjectd *b,
+                                         void *data, double &distance) {
+      auto &q = *static_cast<Query *>(data);
+      distance = q.gap;
+      q.hit = environment_hit(*a, *b, q.gap);
+      return q.hit;
+    });
+    return query.hit;
+  }
   bool hit = false;
   manager.collide(&object, &hit,
                   [](fcl::CollisionObjectd *a, fcl::CollisionObjectd *b, void *data) -> bool {
@@ -227,8 +309,10 @@ RobotModel::~RobotModel() = default;
 RobotModel::RobotModel(const std::string &urdf, const std::string &robot_yaml,
                        const std::string &profile_file, const std::string &config_directory,
                        const std::string &geometry_directory,
-                       std::optional<double> self_filter_sphere_padding)
-    : profile(profile_file) {
+                       std::optional<double> self_filter_sphere_padding, double clearance)
+    : profile(profile_file), environment_clearance_m(clearance) {
+  if (!std::isfinite(clearance) || clearance < 0. || clearance > std::numeric_limits<float>::max())
+    throw std::invalid_argument("environment_clearance_m must be finite and non-negative");
   if (!urdf_.initFile(urdf)) throw std::runtime_error("cannot load URDF " + urdf);
   const auto kin = YAML::LoadFile(robot_yaml)["robot_cfg"]["kinematics"];
   base_ = kin["base_link"].as<std::string>();
@@ -405,7 +489,7 @@ RobotModel::RobotModel(const std::string &urdf, const std::string &robot_yaml,
   }
   mesh_link_indices_.reserve(meshes_.size());
   for (const auto &mesh : meshes_) mesh_link_indices_.push_back(link_indices_.at(mesh.link));
-  const unsigned max_workers = std::min(6u, std::max(1u, std::thread::hardware_concurrency()));
+  const unsigned max_workers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
   worker_meshes_.resize(max_workers);
   worker_poses_.resize(max_workers);
   worker_q_.resize(max_workers);
@@ -475,6 +559,17 @@ std::set<std::string> RobotModel::feedback_joints(const std::set<std::string> &l
   }
   return result;
 }
+std::vector<std::string> RobotModel::active_chain(
+    const std::string &link, const std::vector<std::string> &active) const {
+  std::vector<std::string> chain;
+  for (auto frame = urdf_.getLink(link); frame && frame->parent_joint; frame = frame->getParent()) {
+    const auto &joint = frame->parent_joint->name;
+    if (std::find(active.begin(), active.end(), joint) != active.end()) chain.push_back(joint);
+  }
+  std::reverse(chain.begin(), chain.end());
+  return chain;
+}
+
 std::set<std::string> RobotModel::self_filter_joints(const std::string &group, bool spheres,
                                                    bool compare) const {
   const auto moving = moving_links(group);
@@ -503,6 +598,48 @@ std::vector<Eigen::Vector4d> RobotModel::gripper_spheres(
   }
   return spheres;
 }
+std::optional<double> RobotModel::reach_excess(
+    const std::string &arm, const std::vector<std::string> &active,
+    const std::map<std::string, Transform> &poses, const Transform &goal,
+    double position_tol, double angle_tol) const {
+  const auto chain = tool_chains_.find(arm);
+  if (chain == tool_chains_.end()) return std::nullopt;
+  std::vector<Eigen::Vector3d> points, axes;
+  for (const auto &joint : chain->second) {
+    if (joint->mimic) return std::nullopt;
+    if (std::find(active.begin(), active.end(), joint->name) == active.end()) continue;
+    if (joint->type != urdf::Joint::REVOLUTE && joint->type != urdf::Joint::CONTINUOUS)
+      return std::nullopt;
+    const auto &frame = poses.at(joint->child_link_name);
+    const auto &axis = joint->axis;
+    axes.push_back(frame.linear() * Eigen::Vector3d(axis.x, axis.y, axis.z).normalized());
+    points.push_back(frame.translation());
+  }
+  if (points.size() < 2) return std::nullopt;
+  // Any point on a revolute axis belongs to both adjacent links. The sum
+  // of consecutive distances is always an upper bound, even before convergence.
+  // Shorten the polygon along each axis, holding the last (wrist) point fixed.
+  for (int sweep = 0; sweep < 4; ++sweep) {
+    points[0] += axes[0] * axes[0].dot(points[1] - points[0]);
+    for (size_t i = 1; i + 1 < points.size(); ++i) {
+      const Eigen::Vector3d a = points[i-1] - points[i], b = points[i+1] - points[i];
+      const double x = axes[i].cross(a).norm(), y = axes[i].cross(b).norm();
+      if (x + y > 1e-12)
+        points[i] += axes[i] * ((y * axes[i].dot(a) + x * axes[i].dot(b)) / (x + y));
+    }
+  }
+  double radius = 0.;
+  for (size_t i = 1; i < points.size(); ++i) radius += (points[i] - points[i-1]).norm();
+  // Minimise the target wrist distance over the orientation cone. Grant
+  // the full translational allowance along that best direction as well.
+  const Eigen::Vector3d offset = poses.at(profile.tools.at(arm)).inverse() * points.back();
+  const Eigen::Vector3d u = goal.linear() * offset, v = goal.translation() - points.front();
+  const double gap = std::max(0., std::atan2(u.cross(v).norm(), -u.dot(v)) - angle_tol);
+  const double lower = std::hypot(u.norm() - v.norm(),
+                                  2 * std::sqrt(u.norm() * v.norm()) * std::sin(.5 * gap));
+  return lower - radius - position_tol;
+}
+
 // 该组工具连杆的基座系位姿（仅沿目标单链计算，避免整机 map 分配）。
 Transform RobotModel::tool(const JointMap &state, const std::string &group) const {
   const auto found = tool_chains_.find(group);
@@ -569,10 +706,10 @@ std::vector<double> RobotModel::pack_joint_values(const JointMap &state) const {
 }
 
 void RobotModel::forward_indexed(const std::vector<double> &joint_values,
-                                 std::vector<Transform> &poses) const {
+                                 std::vector<Transform> &poses, const std::vector<CompiledJoint> &joints) const {
   poses.resize(link_indices_.size());
   poses[0] = Transform::Identity();
-  for (const auto &joint : compiled_joints_) {
+  for (const auto &joint : joints) {
     Transform local = joint.origin;
     if (joint.kind != CompiledJoint::Kind::Fixed) {
       const double q = joint_values[joint.source_joint_idx] * joint.multiplier + joint.offset;
@@ -592,7 +729,7 @@ std::optional<Collision> RobotModel::check(const JointMap &state, const std::str
   std::lock_guard<std::mutex> guard(query_mutex_);
   const auto values = pack_joint_values(state);
   std::vector<Transform> poses;
-  forward_indexed(values, poses);
+  forward_indexed(values, poses, compiled_joints_);
   const auto &links = collision_groups_.at(group);
   const auto &moving = links.moving_links;
   for (size_t i = 0; i < meshes_.size(); ++i)
@@ -609,10 +746,9 @@ std::optional<Collision> RobotModel::check(const JointMap &state, const std::str
     for (size_t index : links.moving_meshes) {
       const auto &mesh = meshes_[index];
       if (contact && links.contact_links.count(mesh.link)) continue;
-      if (environment_ && mesh.object->getAABB().overlap(environment_->getAABB()) &&
-          intersects(*mesh.object, *environment_))
+      if (environment_ && environment_hit(*mesh.object, *environment_, environment_clearance_m))
         return Collision{"environment", mesh.link, "environment"};
-      if (voxel_manager_ && intersects_manager(*mesh.object, *voxel_manager_))
+      if (voxel_manager_ && intersects_manager(*mesh.object, *voxel_manager_, environment_clearance_m))
         return Collision{"environment", mesh.link, "environment"};
     }
   for (const auto &target : grasp_targets) {
@@ -644,8 +780,8 @@ std::optional<Collision> RobotModel::check(const JointMap &state, const std::str
           object->getAABB().overlap(mesh.object->getAABB()) && intersects(*object, *mesh.object))
         return Collision{"payload_self", payload.group, mesh.link};
     if (payload_moves && environment &&
-        ((environment_ && intersects(*object, *environment_)) ||
-         (voxel_manager_ && intersects_manager(*object, *voxel_manager_))))
+        ((environment_ && environment_hit(*object, *environment_, environment_clearance_m)) ||
+         (voxel_manager_ && intersects_manager(*object, *voxel_manager_, environment_clearance_m))))
       return Collision{"payload_environment", payload.group, "environment"};
     for (const auto &other : carried)
       if ((payload_moves || other.moves) && object->getAABB().overlap(other.object->getAABB()) &&
@@ -660,21 +796,41 @@ std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
     const JointMap &base_state, const std::vector<std::string> &active_joints,
     const std::vector<double> &samples, const std::string &group,
     bool environment, bool contact,
-    const Payloads &payloads, const Payloads &grasp_targets) const {
+    const Payloads &payloads, const Payloads &grasp_targets, bool check_static_geometry,
+    std::vector<std::optional<Collision>> *per_sample) const {
+  if (per_sample) per_sample->clear();
   if (samples.empty()) return {};
   const size_t stride = active_joints.size();
   if (stride == 0 || samples.size() % stride != 0)
     throw std::invalid_argument("invalid batch FCL sample dimensions");
   const size_t count = samples.size() / stride;
+  if (per_sample) per_sample->resize(count);
   const auto base_values = pack_joint_values(base_state);
   std::vector<size_t> active_indices(stride);
   for (size_t i = 0; i < stride; ++i) active_indices[i] = full_joint_indices_.at(active_joints[i]);
 
+  // Propagate actual input columns through the URDF (including mimic joints).
+  // Unchanged geometry still participates in every collision pair.
+  std::vector<bool> active(base_values.size()), varies(link_indices_.size());
+  for (size_t index : active_indices) active[index] = true;
+  std::vector<CompiledJoint> dynamic_joints;
+  for (const auto &joint : compiled_joints_) {
+    varies[joint.child_idx] = varies[joint.parent_idx] ||
+        (joint.source_joint_idx >= 0 && active[joint.source_joint_idx]);
+    if (varies[joint.child_idx]) dynamic_joints.push_back(joint);
+  }
+  std::vector<size_t> dynamic_meshes;
+  for (size_t m = 0; m < meshes_.size(); ++m)
+    if (varies[mesh_link_indices_[m]]) dynamic_meshes.push_back(m);
+  std::vector<Transform> fixed_poses;
+  forward_indexed(base_values, fixed_poses, compiled_joints_);
+
   std::lock_guard<std::mutex> guard(query_mutex_);
-  ensure_environment_locked(environment);
+  ensure_environment_locked(environment || check_static_geometry);
   const auto &links = collision_groups_.at(group);
   const auto &moving = links.moving_links;
-  const bool check_env = environment && (environment_ || voxel_manager_);
+  const bool check_env = (environment && voxel_manager_) ||
+                         ((environment || check_static_geometry) && environment_);
 
   std::vector<size_t> env_meshes;
   if (check_env) {
@@ -732,10 +888,27 @@ std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
     prepared_payloads.push_back(std::move(item));
   }
 
-  constexpr size_t kChunk = 8;
+  // A single static BVH may span several disconnected obstacles. Cache a
+  // small conservative cover once for all samples, retaining the original
+  // FCL narrow phase and distances for every potentially overlapping batch.
+  std::vector<fcl::AABBd> cover;
+  if (!per_sample && check_env && environment_ && count >= 16) {
+    const auto &model = static_cast<const fcl::BVHModel<fcl::OBBRSSd>&>(
+        *environment_->collisionGeometry());
+    const int span = std::max(12, ((model.num_tris+191)/192)*12);
+    for (int i=0; i<model.num_tris; i+=span) {
+      fcl::AABBd box;
+      for (int j=i; j<std::min(i+span, model.num_tris); ++j)
+        for (int k=0; k<3; ++k) box += model.vertices[model.tri_indices[j][k]];
+      box.expand(Eigen::Vector3d::Constant(environment_clearance_m + 5e-6));
+      cover.push_back(box);
+    }
+  }
+  constexpr size_t kChunk = 16;
+  const size_t chunk = per_sample ? 1 : kChunk;
   const unsigned max_workers = static_cast<unsigned>(worker_meshes_.size());
   const unsigned num_workers =
-      count < 16 ? 1u : std::min<unsigned>(max_workers, static_cast<unsigned>((count + kChunk - 1) / kChunk));
+      std::min<size_t>(max_workers, (count + chunk - 1) / chunk);
 
   std::atomic<size_t> next_index{0};
   std::atomic<size_t> earliest_hit{count};
@@ -749,6 +922,10 @@ std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
       auto &local_meshes = worker_meshes_[worker_id];
       auto &poses = worker_poses_[worker_id];
       auto &q = worker_q_[worker_id];
+      q = base_values;
+      poses = fixed_poses;
+      for (size_t m = 0; m < local_meshes.size(); ++m)
+        if (!varies[mesh_link_indices_[m]]) local_meshes[m].set_mesh_pose(poses[mesh_link_indices_[m]]);
       std::vector<fcl::CollisionObjectd> local_targets;
       local_targets.reserve(prepared_targets.size());
       // FCL constructs the local AABB by writing to the supplied geometry.
@@ -758,32 +935,81 @@ std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
       local_payloads.reserve(prepared_payloads.size());
       for (const auto &payload : prepared_payloads)
         local_payloads.emplace_back(std::make_shared<fcl::Boxd>(payload.size));
+      std::vector<GapWitness> gaps;
+      if (!per_sample && environment_ && (environment_clearance_m > 0. || count >= kChunk))
+        gaps.resize(local_meshes.size() + local_payloads.size());
+      const auto hits_static = [&](fcl::CollisionObjectd &object, size_t index) {
+        if (!cover.empty() && std::none_of(cover.begin(),cover.end(),[&](const auto &box) {
+              return box.overlap(object.getAABB());
+            })) return false;
+        // Only reuse a separation proof inside this immutable batch, for
+        // the same rigid robot link. Payload boxes and distance queries
+        // still use their original narrow phase.
+        if (!per_sample && environment_ && environment_clearance_m == 0. && count >= kChunk &&
+            index < local_meshes.size()) {
+          if (!object.getAABB().overlap(environment_->getAABB())) return false;
+          const auto &mesh = meshes_[index];
+          auto &gap = gaps[index];
+          const auto &pose = object.getTransform();
+          if (gap.spare > 0. && inside_gap(gap, pose, mesh)) return false;
+          const auto &world = static_cast<const fcl::BVHModel<fcl::OBBRSSd>&>(
+              *environment_->collisionGeometry());
+          const double spare = .005 * mesh.model->aabb_radius;
+          if (separated(world, 0, *mesh.model, 0, pose.linear(), pose.translation(), spare + 5e-6)) {
+            gap.pose = pose;
+            gap.spare = spare;
+            return false;
+          }
+        }
+        return environment_ && environment_hit(object, *environment_, environment_clearance_m,
+                                               gaps.empty() ? nullptr : &gaps[index]);
+      };
 
+      std::vector<GapWitness> self_gaps(links.self_pairs.size());
+      const double *last_clear = nullptr;
       auto evaluate = [&](size_t idx) -> std::optional<Collision> {
-        q = base_values;
         const size_t offset = idx * stride;
+        const auto *row = samples.data() + offset;
+        if (last_clear && std::equal(row, row + stride, last_clear)) return {};
         for (size_t k = 0; k < stride; ++k) {
           const double value = samples[offset + k];
           if (!std::isfinite(value))
             throw std::runtime_error("nonfinite joint " + active_joints[k]);
           q[active_indices[k]] = value;
         }
-        forward_indexed(q, poses);
-        for (size_t m = 0; m < local_meshes.size(); ++m)
+        forward_indexed(q, poses, dynamic_joints);
+        for (size_t m : dynamic_meshes)
           local_meshes[m].set_mesh_pose(poses[mesh_link_indices_[m]]);
-        for (const auto &pair : links.self_pairs) {
+        for (size_t p = 0; p < links.self_pairs.size(); ++p) {
+          const auto &pair = links.self_pairs[p];
           auto &first = local_meshes[pair.first];
           auto &second = local_meshes[pair.second];
-          if (first.getAABB().overlap(second.getAABB()) && intersects(first, second))
+          if (!first.getAABB().overlap(second.getAABB())) continue;
+          if (!per_sample && count >= kChunk) {
+            auto &gap = self_gaps[p];
+            const auto &model = *meshes_[pair.second].model;
+            const double radius = model.aabb_center.norm() + model.aabb_radius;
+            const Transform relative = first.getTransform().inverse() * second.getTransform();
+            // Bound displacement of every point relative to the last proof,
+            // never relative to the previous interpolated sample.
+            if (gap.spare > 0. && inside_gap(gap, relative, meshes_[pair.second])) continue;
+            const double padding = 0.005 * radius;
+            if (separated(*meshes_[pair.first].model, 0, model, 0,
+                          relative.linear(), relative.translation(), padding + 5e-6)) {
+              gap.pose = relative;
+              gap.spare = padding;
+              continue;
+            }
+          }
+          if (intersects(first, second))
             return Collision{"self", meshes_[pair.first].link, meshes_[pair.second].link};
         }
         if (check_env) {
           for (size_t m : env_meshes) {
             auto &mesh_obj = local_meshes[m];
-            if (environment_ && mesh_obj.getAABB().overlap(environment_->getAABB()) &&
-                intersects(mesh_obj, *environment_))
+            if (hits_static(mesh_obj, m))
               return Collision{"environment", meshes_[m].link, "environment"};
-            if (voxel_manager_ && intersects_manager(mesh_obj, *voxel_manager_))
+            if (environment && voxel_manager_ && intersects_manager(mesh_obj, *voxel_manager_, environment_clearance_m))
               return Collision{"environment", meshes_[m].link, "environment"};
           }
         }
@@ -808,9 +1034,9 @@ std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
               return Collision{"payload_self", spec.group, meshes_[m].link};
           }
           if (spec.moves && check_env &&
-              ((environment_ && payload_obj.getAABB().overlap(environment_->getAABB()) &&
-                intersects(payload_obj, *environment_)) ||
-               (voxel_manager_ && intersects_manager(payload_obj, *voxel_manager_))))
+              (hits_static(payload_obj, local_meshes.size() + p) ||
+               (environment && voxel_manager_ &&
+                intersects_manager(payload_obj, *voxel_manager_, environment_clearance_m))))
             return Collision{"payload_environment", spec.group, "environment"};
           for (size_t other = 0; other < p; ++other) {
             if ((spec.moves || prepared_payloads[other].moves) &&
@@ -819,13 +1045,18 @@ std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
               return Collision{"payload_payload", spec.group, prepared_payloads[other].group};
           }
         }
+        last_clear = row;
         return {};
       };
 
       while (!has_exception.load(std::memory_order_relaxed)) {
-        const size_t begin = next_index.fetch_add(kChunk, std::memory_order_relaxed);
+        const size_t begin = next_index.fetch_add(chunk, std::memory_order_relaxed);
         if (begin >= count || begin >= earliest_hit.load(std::memory_order_relaxed)) break;
-        const size_t end = std::min(begin + kChunk, count);
+        if (per_sample) {
+          (*per_sample)[begin] = evaluate(begin);
+          continue;
+        }
+        const size_t end = std::min(begin + chunk, count);
         for (size_t idx = begin; idx < end; ++idx) {
           if (idx >= earliest_hit.load(std::memory_order_relaxed) ||
               has_exception.load(std::memory_order_relaxed))
@@ -851,6 +1082,9 @@ std::optional<RobotModel::BatchCollision> RobotModel::check_batch(
 
   batch_pool_->run(num_workers, run_worker);
   if (worker_exception) std::rethrow_exception(worker_exception);
+  if (per_sample)
+    for (size_t i = 0; i < count; ++i)
+      if ((*per_sample)[i]) return BatchCollision{i, *(*per_sample)[i]};
   return best_hit;
 }
 // 判断点是否落在运动连杆里。预算用完就停，剩下的点不算本体。
@@ -989,6 +1223,9 @@ void RobotModel::set_environment(std::vector<Eigen::Vector3d> vertices,
     pending_voxels_ = EnvironmentVoxels{std::move(voxel_centers), voxel_pitch};
   else
     pending_voxels_.reset();
+  // For a cloud-only world, finish the FCL index during scene preparation
+  // so that the first IK query doesn't have to build it under the query lock.
+  if (pending_voxels_ && !pending_environment_) ensure_environment_locked(true);
 }
 // 去掉环境障碍，自碰撞检查仍然保留。
 void RobotModel::clear_environment() {

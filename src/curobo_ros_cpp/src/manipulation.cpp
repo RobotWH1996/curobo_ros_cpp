@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // 编排抓放阶段，合并并提交轨迹块，汇总规划和执行结果。
+#include <limits>
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include "curobo_ros_cpp/node.hpp"
+#include "curobo_ros_cpp/detail/contact_axis.hpp"
+#include "curobo_ros_cpp/detail/release_check.hpp"
+#include "curobo_ros_cpp/detail/reverse_approach.hpp"
 namespace curobo_ros_cpp {
 namespace {
 // 切出 [start, end] 上的轨迹，时间改成从 0 开始。
@@ -39,56 +44,19 @@ Trajectory without_wheel_joints(const Trajectory &trajectory) {
 struct ContactPath {
   Transform start, end;
 };
-struct RestoreWorld {
-  NativePlanner *planner;
-  rclcpp::Logger logger;
-  Payloads payloads;
-  std::optional<WorldState> world;
-  uint64_t generation = 0;
-  bool payloads_changed = false;
 
-  void capture() {
-    payloads = planner->payloads();
-    world = planner->world_state();
-    generation = planner->world_generation();
-  }
-
-  void set_payloads(const Payloads &value) {
-    payloads_changed = true;
-    planner->set_payloads(value);
-  }
-
-  void keep_payloads() { payloads_changed = false; }
-
-  double finish() noexcept {
-    if (!world) return 0.;
-    auto previous = std::move(world);
-    world.reset();
-    const bool world_changed = planner->world_generation() != generation;
-    if (!payloads_changed && !world_changed) return 0.;
-    const auto started = Clock::now();
-    try {
-      if (payloads_changed) planner->set_payloads(payloads);
-      if (world_changed) planner->restore_world(*previous);
-    } catch (const std::exception &error) {
-      RCLCPP_ERROR(logger, "Failed to restore planning scene: %s", error.what());
-    } catch (...) {
-      RCLCPP_ERROR(logger, "Unknown error restoring planning scene");
-    }
-    return elapsed_ms(started);
-  }
-
-  ~RestoreWorld() { finish(); }
-};
 }  // namespace
 // 抓取和放置都先规划非接触段，接触段用直线插补，再按夹爪停顿点分块提交。
 TaskResult PlanningNode::manipulate(
     const interfaces::msg::PickTask *pick, const interfaces::msg::PlaceTask *place, double timeout,
     const std::function<bool()> &cancelled,
     const std::function<void(const std::string &, const std::string &)> &feedback,
-    Clock::time_point started, const std::string &task_id, bool stop_at_pick) {
+    Clock::time_point started, const std::string &task_id, bool stop_at_pick,
+    PickHandoff *handoff, bool replay) {
   TaskResult result;
   result.execution_requested = execution->enabled();
+  const bool preparing = handoff && !replay;
+  std::map<std::string, PlanResult> prepared_segments;
   const double task_timeout = timeout > 0. ? timeout : parameter<double>("pick_place_timeout", 180.);
   const auto timed_out = [&] { return elapsed_ms(started) >= task_timeout * 1000.; };
   const auto stopped = [&] { return cancelled() || timed_out(); };
@@ -106,7 +74,7 @@ TaskResult PlanningNode::manipulate(
   };
   RestoreWorld restore{planner.get(), get_logger(), {}, std::nullopt};
   bool submitted = false;
-  const bool external_stream = !execution->enabled() && !task_id.empty();
+  const bool external_stream = !preparing && !execution->enabled() && !task_id.empty();
   uint32_t block_revision = 0;
   builtin_interfaces::msg::Time stream_stamp;
   auto send_block = [&](bool final, bool cancel) {
@@ -114,13 +82,23 @@ TaskResult PlanningNode::manipulate(
     if (block_revision == 0) stream_stamp = now();
     interfaces::msg::TrajectoryBlock message;
     message.task_id = task_id;
-    message.block_index = ++block_revision;
+    message.block_index = block_revision + 1;
     message.final = final;
     message.cancel = cancel;
     result.trajectory.header.frame_id = base;
     result.trajectory.header.stamp = stream_stamp;
     message.trajectory = result.trajectory;
+    if (replay && !cancel) {
+      validate_start(handoff->start, result.trajectory);
+      handoff->before_dispatch();
+      if (stopped()) throw std::runtime_error("pick handoff cancelled before dispatch");
+      result.trajectory_published = true;
+    }
+    ++block_revision;
     block_pub_->publish(message);
+    if (block_revision == 1 && !cancel)
+      RCLCPP_INFO(get_logger(), "【单臂抓放 · 首块提交】block=1 ｜ points %zu ｜ 用时 %.1f 毫秒",
+                  message.trajectory.points.size(), elapsed_ms(started));
   };
   auto check = [&] {
     if (cancelled()) throw std::runtime_error("cancelled");
@@ -128,10 +106,15 @@ TaskResult PlanningNode::manipulate(
   };
   try {
     check();
+    if ((handoff || replay) &&
+        (!pick || place || stop_at_pick || execution->enabled() ||
+         (handoff && !handoff->scene) || (preparing && !task_id.empty()) ||
+         (replay && (!handoff || task_id.empty() || !handoff->before_dispatch))))
+      throw std::invalid_argument("pick handoff requires a full single-arm pick with external execution");
     if (cloud_mode_ != "mesh")
       throw std::invalid_argument("pick/place requires pointcloud_collision=mesh");
     if (execution->active()) throw std::runtime_error("execution busy");
-    execution->clear();
+    if (!handoff) execution->clear();
     const std::string group = pick ? pick->group_name : place->group_name;
     const auto held = std::find_if(held_payloads_.begin(), held_payloads_.end(),
                                    [&](const Payload &object) { return object.group == group; });
@@ -155,7 +138,13 @@ TaskResult PlanningNode::manipulate(
       if (std::abs(pick->close_position - pick->open_position) < 1e-6)
         throw std::invalid_argument("pick open and close targets coincide");
     }
-    if (place) validate_gripper(place->open_position);
+    double placed_object_z_offset_m = 0.;
+    if (place) {
+      validate_gripper(place->open_position);
+      placed_object_z_offset_m = parameter<double>("placed_object_z_offset_m", 0.);
+      if (!std::isfinite(placed_object_z_offset_m))
+        throw std::invalid_argument("placed_object_z_offset_m must be finite");
+    }
     const auto names = robot->full_joint_names;
     Payload object;
     object.group = group;
@@ -219,12 +208,32 @@ TaskResult PlanningNode::manipulate(
       for (const auto &waypoint : place->waypoints) validate_waypoint(waypoint, false);
       validate_waypoint(place->end_pose, true);
     }
-    const auto cloud = select_cloud(CloudFreshness::WaitForPickPlace, true);
+    const auto cloud = handoff ? nullptr : select_cloud(CloudFreshness::WaitForPickPlace, true);
     check();
-    const auto &frozen_cloud = prepare_world(group, cloud);
-    restore.capture();
+    const std::vector<Point> *frozen_points;
+    if (handoff) {
+      restore.capture();
+      planner->restore_world(*handoff->scene);
+      frozen_points = &handoff->scene->points;
+    } else {
+      frozen_points = &prepare_world(group, cloud, CloudFreshness::WaitForPickPlace).points;
+      restore.capture();
+    }
     check();
-    const auto initial = state(true);
+    auto initial = handoff ? handoff->start : state(true);
+    if (handoff) {
+      for (const auto &name : planning_joints_)
+        if (!std::isfinite(initial.at(name)))
+          throw std::invalid_argument("invalid pick handoff joint " + name);
+    }
+    if (replay) {
+      const auto measured = state(true);
+      const auto &arm_joints = robot->profile.groups.at(group);
+      // Recheck cached arm commands against the measured body and gripper geometry.
+      for (const auto &name : planning_joints_)
+        if (std::find(arm_joints.begin(), arm_joints.end(), name) == arm_joints.end())
+          initial[name] = measured.at(name);
+    }
     auto current = initial;
     if (place && std::abs(place->open_position - (pick ? pick->close_position : initial.at(gripper))) < 1e-6)
       throw std::invalid_argument("place release equals initial gripping position");
@@ -237,7 +246,7 @@ TaskResult PlanningNode::manipulate(
       object.size = size(pick->object_size);
       object.in_tool = grasp.inverse() * reference;
       object.source_pose = reference;
-      if (cloud) cloud_source_pose = reference;
+      if (cloud || handoff) cloud_source_pose = reference;
     } else if (held != held_payloads_.end()) {
       object = *held;
     } else {
@@ -253,8 +262,8 @@ TaskResult PlanningNode::manipulate(
     // 冻结点云里的工件位置不随手臂移动，已确认携物在取帧时已扣除。
     auto refresh_world = [&]() {
       const auto points = cloud_source_pose
-          ? exclude_box(frozen_cloud.points, *cloud_source_pose, object.size)
-          : frozen_cloud.points;
+          ? exclude_box(*frozen_points, *cloud_source_pose, object.size)
+          : *frozen_points;
       planner->set_world(points, cloud_settings_.pitch, cloud_mode_, voxel_center_,
                          voxel_dimensions_);
     };
@@ -264,12 +273,27 @@ TaskResult PlanningNode::manipulate(
     std::vector<ContactPath> contact_paths;
     std::vector<JointMap> stage_states;
     std::vector<std::string> stages;
+    std::string shortened_approach_stage;
     double open_from = initial.at(gripper), open_to = pick ? pick->open_position : open_from;
     bool opening = pick && !stop_at_pick;
     auto set_stage = [&](const std::string &stage) {
       check();
       result.stage = stage;
       feedback(stage, "planning");
+    };
+    auto cached_segment = [&](const std::string &stage) {
+      const auto found = handoff->segments.find(stage);
+      if (found == handoff->segments.end())
+        throw std::runtime_error("pick handoff segment missing: " + stage);
+      return found->second;
+    };
+    auto verify_replay_endpoint = [&](const Transform &target) {
+      const auto achieved = robot->tool(current, group);
+      if ((achieved.translation() - target.translation()).norm() >
+              planner->settings.position_tolerance ||
+          Eigen::Quaterniond(achieved.linear()).angularDistance(Eigen::Quaterniond(target.linear())) >
+              planner->settings.orientation_tolerance)
+        throw std::runtime_error("pick handoff endpoint differs from target: " + result.stage);
     };
     auto add_segment = [&](PlanResult part, const std::string &stage, bool contact,
                            const Transform &start_pose, const Transform &end_pose, double wall_ms) {
@@ -284,6 +308,7 @@ TaskResult PlanningNode::manipulate(
         throw std::runtime_error(part.message);
       }
       check();
+      if (preparing) prepared_segments.emplace(stage, part);
       auto full = expand_trajectory(part.trajectory, names, current);
       for (size_t i = 0; i < names.size(); ++i) current[names[i]] = full.points.back().positions[i];
       pending.push_back(std::move(full));
@@ -300,24 +325,35 @@ TaskResult PlanningNode::manipulate(
                   part.trajectory.points.size());
     };
     // 规划一段非接触 OPT 或接触直线，到夹爪动作再合并。
+    Trajectory inbound;
     auto move = [&](const interfaces::msg::MotionWaypoint &waypoint, const std::string &stage,
                     bool contact, const std::optional<Transform> &target) {
       set_stage(stage);
       const auto before = Clock::now();
       PlanResult part;
       const Transform start_pose = contact ? robot->tool(current, group) : Transform::Identity();
-      if (target) publish_goals(stage, {{tool, *target}});
-      if (target)
+      if (target && !handoff) publish_goals(stage, {{tool, *target}});
+      if (replay)
+        part = cached_segment(stage);
+      else if (target)
         part = contact ? planner->interpolate(group, current, start_pose, *target)
-                       : planner->plan_pose(group, current, {{tool, *target}});
-      else if (waypoint.type == "joint")
-        part = planner->plan_joint(group, current, waypoint.joint_positions);
+                       : planner->plan_pose(group, current, {{tool, *target}}, 3, false, true);
+      else if (waypoint.type == "joint") {
+        if (stage == "end" && !inbound.points.empty())
+          part = detail::reverse_approach(*planner, group, current, robot->profile.groups.at(group),
+                                          waypoint.joint_positions, inbound);
+        if (!part.success) part = planner->plan_joint(group, current, waypoint.joint_positions, 3, true);
+      }
       else if (waypoint.type == "pose")
-        part = planner->plan_pose(group, current, {{tool, in_base(waypoint.pose)}});
+        part = planner->plan_pose(group, current, {{tool, in_base(waypoint.pose)}}, 3, false, true);
       else
         throw std::invalid_argument("waypoint.type must be joint or pose");
       add_segment(std::move(part), stage, contact, start_pose,
                   contact ? *target : Transform::Identity(), elapsed_ms(before));
+      if (replay) {
+        if (target) verify_replay_endpoint(*target);
+        else if (waypoint.type == "pose") verify_replay_endpoint(in_base(waypoint.pose));
+      }
     };
     // 合并已经规划的手臂段，并检查接触段仍沿直线。
     auto arm_block = [&]() {
@@ -349,11 +385,16 @@ TaskResult PlanningNode::manipulate(
               interval(candidate.trajectory, candidate.boundaries[i], candidate.boundaries[i + 1]);
           try {
             const bool descent = stages[i] == "pick" || stages[i] == "place";
-            planner->validate(group, stage_states[i], slice, !contacts[i] || descent, std::nullopt,
-                              /*mesh_along_path=*/descent, {}, /*environment=*/!contacts[i]);
-          } catch (const std::exception &error) {
+            const bool mesh_along_path = !contacts[i] || descent || replay || stages[i] == shortened_approach_stage;
+            const bool retreat = stages[i] == "retreat";
+            const bool lift = retreat && release_lift(contact_paths[i].start, contact_paths[i].end,
+                                                      planner->settings);
+            planner->validate(group, stage_states[i], slice, !contacts[i] || descent || retreat,
+                              std::nullopt, mesh_along_path || retreat, {}, !contacts[i] || (retreat && !lift));
+            if (lift) validate_release_exit(*planner, group, stage_states[i], slice);
+          } catch (const TrajectoryCandidateRejected &error) {
             result.stage = stages[i];
-            throw std::runtime_error("拼接轨迹验收失败 | segment=" + stages[i] +
+            throw TrajectoryCandidateRejected("拼接轨迹验收失败 | segment=" + stages[i] +
                                      " | block_interval=[" +
                                      std::to_string(candidate.boundaries[i]) + ", " +
                                      std::to_string(candidate.boundaries[i + 1]) + "] s | " +
@@ -369,9 +410,9 @@ TaskResult PlanningNode::manipulate(
             const auto direction = delta / length;
             const Eigen::Quaterniond a(path.start.linear()), b(path.end.linear());
             double previous = -1.;
-            for (const auto &point : slice.points) {
+            auto verify_pose = [&](const auto &positions) {
               JointMap joints = stage_states[i];
-              for (size_t j = 0; j < names.size(); ++j) joints[names[j]] = point.positions[j];
+              for (size_t j = 0; j < names.size(); ++j) joints[names[j]] = positions[j];
               const auto at = robot->tool(joints, group);
               const Eigen::Vector3d offset = at.translation() - path.start.translation();
               const double along = offset.dot(direction);
@@ -383,8 +424,17 @@ TaskResult PlanningNode::manipulate(
                   Eigen::Quaterniond(at.linear())
                           .angularDistance(a.slerp(std::clamp(along / length, 0., 1.), b)) >
                       planner->settings.orientation_tolerance + .005)
-                throw std::runtime_error("merged contact path deviates from line");
+                throw TrajectoryCandidateRejected("merged contact path deviates from line");
               previous = along;
+            };
+            if (replay) {
+              const auto duration_s = seconds(slice.points.back().time_from_start);
+              const int count = std::max(1, static_cast<int>(std::ceil(duration_s / .02)));
+              TrajectorySampler sampler(slice);
+              for (int sample = 0; sample <= count; ++sample)
+                verify_pose(sampler.sample(duration_s * sample / count).position);
+            } else {
+              for (const auto &point : slice.points) verify_pose(point.positions);
             }
             contact_fk_ms += elapsed_ms(before_fk);
           }
@@ -392,17 +442,31 @@ TaskResult PlanningNode::manipulate(
       };
       BlendedTrajectory merged;
       double blend_ms = 0., validation_ms = 0., contact_fk_ms = 0.;
-      try {
-        merged = blend_trajectories(pending, arm_joints, dynamic, contacts);
+      for (double scale : {1., .5, .25}) {
+        check();
+        result.stage = requested_stage;
+        try {
+          auto trial = blend_trajectories(pending, arm_joints, dynamic, contacts, scale);
+          blend_ms = elapsed_ms(before);
+          apply_opening(trial);
+          verify_block(trial, validation_ms, contact_fk_ms);
+          if (scale < 1.) {
+            const auto seam = sample_trajectory(trial.trajectory, trial.boundaries.at(1));
+            RCLCPP_INFO(get_logger(), "【合并 · 缩窗】窗口 %.0f%% 通过 ｜ %s → %s ｜ 接缝速度范数 %.6f rad/s",
+                        100.*scale, stages.front().c_str(), stages.back().c_str(), seam.velocity.norm());
+          }
+          merged = std::move(trial);
+          break;
+        } catch (const TrajectoryCandidateRejected &error) {
+          if (pending.size() <= 1) throw;
+          RCLCPP_INFO(get_logger(), "【合并 · 窗口】%.0f%% 拒绝 ｜ %s", 100.*scale, error.what());
+        }
+      }
+      if (merged.trajectory.points.empty()) {
+        check();
         blend_ms = elapsed_ms(before);
-        apply_opening(merged);
-        verify_block(merged, validation_ms, contact_fk_ms);
-      } catch (const std::exception &blend_error) {
-        if (pending.size() <= 1) throw;
-        if (blend_ms == 0.) blend_ms = elapsed_ms(before);
         RCLCPP_WARN(get_logger(),
-                    "【合并 · 回退】平滑拐角拼接或验收未通过，改用逐段零速衔接重试：%s",
-                    blend_error.what());
+                    "【合并 · 回退】平滑窗口均未通过，改用逐段零速衔接重试");
         const auto fallback_before = Clock::now();
         std::vector<Trajectory> retimed;
         retimed.reserve(pending.size());
@@ -444,6 +508,7 @@ TaskResult PlanningNode::manipulate(
       contact_paths.clear();
       stage_states.clear();
       stages.clear();
+      shortened_approach_stage.clear();
       return merged.trajectory;
     };
     // 把本块接到已提交轨迹末尾。控制器收到的是从任务起点开始的整段。
@@ -451,6 +516,7 @@ TaskResult PlanningNode::manipulate(
       if (chunk.points.empty()) return;
       check();
       completed.push_back(without_wheel_joints(chunk));
+      if (handoff) return;
       result.trajectory = concatenate(completed);
       if (completed.size() == 1) validate_start(initial, result.trajectory);
       publish(group, initial, result.trajectory, !execution->enabled() && !external_stream);
@@ -464,6 +530,8 @@ TaskResult PlanningNode::manipulate(
     auto close = [&](double target, const std::string &stage) {
       set_stage(stage);
       auto block = arm_block();
+      const bool stream_arm = external_stream && !handoff && !block.points.empty();
+      if (stream_arm) commit(std::move(block));
       const double time = robot->gripper_duration(gripper, current.at(gripper), target);
       Trajectory gripper_path;
       if (time > 0)
@@ -477,7 +545,7 @@ TaskResult PlanningNode::manipulate(
       current[gripper] = target;
       result.trajectories.push_back(without_wheel_joints(gripper_path));
       result.trajectory_stages.push_back(stage);
-      commit(block.points.empty() ? gripper_path : concatenate({block, gripper_path}));
+      commit(stream_arm || block.points.empty() ? gripper_path : concatenate({block, gripper_path}));
     };
     interfaces::msg::MotionWaypoint empty;
     if (pick) {
@@ -488,24 +556,55 @@ TaskResult PlanningNode::manipulate(
       if ((grasp.translation() - prepick.translation()).norm() < 1e-6 ||
           (grasp.translation() - lift.translation()).norm() < 1e-6)
         throw std::invalid_argument("pick approach/lift separation required");
+      // 感知可能已从点云中扣掉目标。到预抓之前，夹爪也不能穿过工件。
+      planner->add_placed_object(object.source_pose, object.size);
       for (size_t i = 0; i < pick->waypoints.size(); ++i)
         move(pick->waypoints[i], "pick_via_" + std::to_string(i), false, {});
       set_stage("prepick");
-      publish_goals("prepick", {{tool, prepick}});
-      auto plan = planner->plan_contact_approach(group, current, {{tool, prepick}}, {{tool, grasp}},
-                                                 {}, check, /*rrt_on_first_attempt=*/true);
+      if (!handoff) publish_goals("prepick", {{tool, prepick}});
+      NativePlanner::ContactApproach plan;
+      if (replay) {
+        if (!handoff->prepick) throw std::runtime_error("pick handoff precontact target missing");
+        plan.approach = cached_segment("prepick");
+        plan.descent = cached_segment("pick");
+        plan.precontact.emplace(tool, *handoff->prepick);
+      } else {
+        plan = planner->plan_contact_approach(group, current, {{tool, prepick}},
+                                             {{tool, grasp}}, {}, check,
+                                             /*rrt_on_first_attempt=*/true);
+      }
+      if (plan.shortened) {
+        if (!handoff) publish_goals("prepick", plan.precontact);
+        shortened_approach_stage = "prepick";
+      }
       add_segment(std::move(plan.approach), "prepick", false, Transform::Identity(), Transform::Identity(),
                   plan.approach_ms);
+      if (preparing) handoff->prepick = plan.precontact.at(tool);
+      if (replay) verify_replay_endpoint(plan.precontact.at(tool));
       set_stage("pick");
-      publish_goals("pick", {{tool, grasp}});
+      if (!handoff) publish_goals("pick", {{tool, grasp}});
       add_segment(std::move(plan.descent), "pick", true, robot->tool(current, group), grasp,
                   plan.descent_ms);
+      if (replay) verify_replay_endpoint(grasp);
       if (!stop_at_pick) {
         close(pick->close_position, "close");
+        if (handoff) {
+          // Drop the temporary grasp box and exclude the picked object from
+          // this handoff's frozen cloud in one update. Keep all other boxes.
+          auto lifted = *handoff->scene;
+          lifted.points = exclude_box(*frozen_points, *cloud_source_pose, object.size);
+          lifted.pitch = cloud_settings_.pitch;
+          lifted.mode = cloud_mode_;
+          lifted.center = voxel_center_;
+          lifted.dimensions = voxel_dimensions_;
+          planner->restore_world(lifted);
+        } else {
+          planner->restore_world(*restore.world);
+        }
         object.source_pose = robot->tool(current, group) * object.in_tool;
         restore.set_payloads({object});
         move(empty, "lift", true, lift);
-        refresh_world();
+        if (!handoff) refresh_world();
         if (!pick->end_pose.type.empty()) move(pick->end_pose, "end", false, {});
       }
     }
@@ -522,7 +621,12 @@ TaskResult PlanningNode::manipulate(
       set_stage("preplace");
       publish_goals("preplace", {{tool, preplace}});
       auto plan = planner->plan_contact_approach(group, current, {{tool, preplace}}, {{tool, goal}},
-                                                 {}, check);
+                                                {}, check);
+      if (plan.shortened) {
+        publish_goals("preplace", plan.precontact);
+        shortened_approach_stage = "preplace";
+      }
+      if (place->waypoints.empty() && place->end_pose.type == "joint") inbound = plan.approach.trajectory;
       add_segment(std::move(plan.approach), "preplace", false, Transform::Identity(), Transform::Identity(),
                   plan.approach_ms);
       set_stage("place");
@@ -535,14 +639,56 @@ TaskResult PlanningNode::manipulate(
                                      [&](const Payload &payload) { return payload.group == group; }),
                       remaining.end());
       restore.set_payloads(remaining);
-      planner->add_placed_object(goal * object.in_tool, object.size);
-      move(empty, "retreat", true, retreat);
+      object.source_pose = robot->tool(current, group) * object.in_tool;
+      object.source_pose.translation().z() += placed_object_z_offset_m;
+      planner->add_placed_object(object.source_pose, object.size);
+      if (!place->end_pose.type.empty() && release_lift(goal, retreat, planner->settings)) {
+        set_stage("retreat");
+        const auto start = robot->tool(current, group);
+        const auto before = Clock::now();
+        bool accepted = false;
+        for (double scale : release_scales) {
+          check();
+          const auto scaled = contact_axis_target({{tool, goal}}, {{tool, retreat}}, scale);
+          if (scaled.empty()) break;
+          const auto &target = scaled.at(tool);
+          auto part = planner->interpolate(group, current, start, target);
+          if (!part.success) throw std::runtime_error(part.message);
+          try {
+            validate_release_exit(*planner, group, current, part.trajectory);
+          } catch (const TrajectoryCandidateRejected &error) {
+            RCLCPP_WARN(get_logger(), "【撤退终点】原轴 %.1f%% 未通过：%s", scale * 100., error.what());
+            continue;
+          }
+          publish_goals("retreat", scaled);
+          add_segment(std::move(part), "retreat", true, start, target, elapsed_ms(before));
+          RCLCPP_INFO(get_logger(), "【撤退终点】原轴 %.1f%% 通过", scale * 100.);
+          accepted = true;
+          break;
+        }
+        if (!accepted) throw std::runtime_error("no collision-free release exit on contact axis");
+      } else {
+        move(empty, "retreat", true, retreat);
+      }
       refresh_world();
       if (!place->end_pose.type.empty()) move(place->end_pose, "end", false, {});
     }
     auto remainder = arm_block();
     if (!remainder.points.empty()) commit(std::move(remainder));
     check();
+    if (handoff) {
+      result.trajectory = concatenate(completed);
+      if (result.trajectory.points.size() < 2)
+        throw std::runtime_error("pick handoff produced no complete trajectory");
+      planner->validate(group, initial, result.trajectory, /*collision=*/false);
+      if (replay) {
+        set_stage("pick_handoff_ready");
+        validate_start(handoff->start, result.trajectory);
+        publish(group, initial, result.trajectory, false);
+      } else {
+        handoff->segments = std::move(prepared_segments);
+      }
+    }
     const double planning_ms = elapsed_ms(started);
     if (submitted) {
       execution->wait(stopped);
@@ -558,6 +704,12 @@ TaskResult PlanningNode::manipulate(
     } else {
       send_block(true, false);
     }
+    if (place && (external_stream || submitted)) {
+      release_endpoint_ = current;
+      released_objects_ = {object};
+    }
+    if (place && external_stream && cloud)
+      result.handoff_scene = std::make_shared<const WorldState>(planner->world_state());
     const double restore_ms = restore.finish();
     result.success = true;
     result.message = "planning success";
@@ -585,632 +737,4 @@ TaskResult PlanningNode::manipulate(
   return result;
 }
 
-interfaces::action::DualPick::Result PlanningNode::dual_pick(
-    const interfaces::action::DualPick::Goal &goal, const std::string &task_id,
-    const std::function<bool()> &stopped,
-    const std::function<void(const std::string &, const std::string &, const std::string &)> &feedback) {
-  interfaces::action::DualPick::Result result;
-  const auto started = Clock::now();
-  const std::string group = "both_arms";
-  const std::array<std::string, 2> sides{"left_arm", "right_arm"};
-  const std::array<const interfaces::msg::PickTask *, 2> tasks{&goal.left, &goal.right};
-  std::array<std::string, 2> grippers;
-  std::array<double, 2> open{}, close{};
-  std::map<std::string, Transform> prepicks, grasps, lifts;
-  Payloads objects;
-  const bool stream_blocks = goal.publish_trajectory && !task_id.empty();
-  uint32_t block_revision = 0;
-  builtin_interfaces::msg::Time stream_stamp;
-  auto send_block = [&](bool final, bool cancel) {
-    if (!stream_blocks) return;
-    if (block_revision == 0) stream_stamp = now();
-    interfaces::msg::TrajectoryBlock block;
-    block.task_id = task_id;
-    block.block_index = ++block_revision;
-    block.final = final;
-    block.cancel = cancel;
-    result.trajectory.header.frame_id = base;
-    result.trajectory.header.stamp = stream_stamp;
-    block.trajectory = result.trajectory;
-    block_pub_->publish(block);
-  };
-  auto check = [&] {
-    if (stopped()) throw std::runtime_error("dual pick cancelled or timed out");
-  };
-  auto stage = [&](const std::string &name, const std::string &side) {
-    result.stage = name;
-    result.failed_group = side;
-    check();
-    feedback(name, side, "planning");
-  };
-
-  try {
-    stage("prepare", group);
-    if (cloud_mode_ != "mesh") throw std::invalid_argument("dual pick requires pointcloud_collision=mesh");
-    if (execution->active() || (goal.publish_trajectory && execution->enabled()))
-      throw std::invalid_argument("dual pick publishing requires an idle SDK bridge mode");
-    if (!held_payloads_.empty()) throw std::invalid_argument("release carried objects before dual pick");
-    for (size_t i = 0; i < sides.size(); ++i) {
-      const auto &side = sides[i];
-      const auto &task = *tasks[i];
-      result.failed_group = side;
-      if (task.group_name != side || !task.waypoints.empty() || !task.end_pose.type.empty() ||
-          !task.end_pose.joint_positions.empty() || !task.end_pose.pose.header.frame_id.empty())
-        throw std::invalid_argument("dual pick requires the fixed arm and empty waypoints/end_pose");
-      grippers[i] = robot->profile.grippers.at(side);
-      open[i] = task.open_position;
-      close[i] = task.close_position;
-      const auto [lower, upper] = robot->limits.at(grippers[i]);
-      if (!(open[i] >= lower && open[i] <= upper && close[i] >= lower && close[i] < open[i]))
-        throw std::invalid_argument("dual pick gripper targets must close within URDF limits");
-      const auto &tool = robot->profile.tools.at(side);
-      const auto reference = in_base(task.tool_pose);
-      const auto grasp = compose(reference, task.pick_pose, task.in_base_frame);
-      const auto prepick = compose(reference, task.prepick_in_target, task.in_base_frame);
-      const auto lift = compose(reference, task.lift_in_target, task.in_base_frame);
-      const double descent = (prepick.translation() - grasp.translation()).norm();
-      const double rise = (lift.translation() - grasp.translation()).norm();
-      if (descent < .001 || descent > .5 || rise < .001 || rise > .5)
-        throw std::invalid_argument("dual pick contact paths must be between 1mm and 0.5m");
-      const Eigen::Vector3d size(task.object_size.x, task.object_size.y, task.object_size.z);
-      if (!size.allFinite() || (size.array() <= 0.).any())
-        throw std::invalid_argument("dual pick requires three positive object dimensions per arm");
-      prepicks.emplace(tool, prepick);
-      grasps.emplace(tool, grasp);
-      lifts.emplace(tool, lift);
-      objects.push_back({side, size, grasp.inverse() * reference, reference});
-    }
-    if ((objects[0].source_pose.translation() - objects[1].source_pose.translation()).norm() < .001)
-      throw std::invalid_argument("dual pick requires two distinct objects");
-
-    stage("scene", group);
-    const auto scene_started = Clock::now();
-    RestoreWorld restore{planner.get(), get_logger(), {}, std::nullopt};
-    const auto cloud = select_cloud(CloudFreshness::WaitForPickPlace, true);
-    check();
-    prepare_world(group, cloud);
-    restore.capture();
-    check();
-    const auto initial = state(true);
-    auto current = initial;
-    const auto &arm = robot->profile.groups.at(group);
-    auto names = robot->full_joint_names;
-    names.erase(std::remove_if(names.begin(), names.end(),
-                               [](const std::string &name) { return name.rfind("Wheel", 0) == 0; }),
-                names.end());
-    const auto dynamics = planner->dynamic_limits(group);
-    const double scene_ms = elapsed_ms(scene_started);
-
-    auto accept = [&](Trajectory trajectory, const JointMap &validation_state,
-                      const Payloads &targets, bool environment, bool already_validated = false) {
-      const double scale = retime_dynamics(trajectory, arm, dynamics);
-      if (!already_validated || scale > 1.)
-        planner->validate(group, validation_state, trajectory, true, std::nullopt, true, targets,
-                          environment);
-      const auto &end = trajectory.points.back().positions;
-      for (size_t i = 0; i < names.size(); ++i) current[names[i]] = end[i];
-      result.trajectory_stages.push_back(result.stage);
-      result.trajectories.push_back(std::move(trajectory));
-    };
-    auto arm_path = [&](PlanResult part) {
-      if (!part.success) throw std::runtime_error(part.message);
-      auto path = expand_trajectory(part.trajectory, names, current);
-      for (auto *point : {&path.points.front(), &path.points.back()}) {
-        point->velocities.assign(names.size(), 0.);
-        point->accelerations.assign(names.size(), 0.);
-      }
-      return path;
-    };
-    auto gripper_time = [&](const std::array<double, 2> &targets) {
-      double time = 0.;
-      for (size_t i = 0; i < grippers.size(); ++i)
-        if (std::abs(targets[i] - current.at(grippers[i])) > 1e-8) {
-          const auto [lower, upper] = robot->limits.at(grippers[i]);
-          time = std::max(time, robot->gripper_duration(grippers[i], upper, lower));
-        }
-      return time;
-    };
-
-    stage("prepick", group);
-    publish_goals("dual_prepick", prepicks);
-    auto prepick_state = current;
-    for (size_t i = 0; i < grippers.size(); ++i) {
-      const double from = current.at(grippers[i]);
-      if (robot->gripper_duration(grippers[i], from, open[i]) == 0.) open[i] = from;
-      prepick_state.at(grippers[i]) = open[i];
-    }
-    const auto approach_started = Clock::now();
-    auto plan = planner->plan_contact_approach(group, prepick_state, prepicks, grasps, objects, check);
-    const double contact_approach_ms = elapsed_ms(approach_started);
-    const auto accept_approach_started = Clock::now();
-    auto approach = arm_path(std::move(plan.approach));
-    if (const double opening_time = gripper_time(open); opening_time > 0.) {
-      append_hold(approach, opening_time - seconds(approach.points.back().time_from_start));
-      // 两侧在同一个停稳点结束张开，桥接在该点确认到位。
-      const double end = seconds(approach.points.back().time_from_start);
-      for (size_t i = 0; i < grippers.size(); ++i)
-        overlay_gripper(approach, grippers[i], current.at(grippers[i]), open[i], end);
-    }
-    // GPU 沿用张开几何，FCL 从轨迹采样两侧的实际开度。
-    accept(std::move(approach), prepick_state, {}, /*environment=*/true);
-    const double approach_accept_ms = elapsed_ms(accept_approach_started);
-
-    stage("descend", group);
-    // 接触段保留工件盒，只有对应夹爪的指定指尖允许接触；plan_contact_approach 已完成整轨 FCL 验收。
-    publish_goals("dual_pick", grasps);
-    accept(arm_path(std::move(plan.descent)), current, objects,
-           /*environment=*/false, /*already_validated=*/true);
-    if (stream_blocks) {
-      result.trajectory = concatenate(result.trajectories);
-      validate_dynamics(result.trajectory, arm, dynamics);
-      if (result.trajectory.points.size() > 5000)
-        throw std::runtime_error("dual pick trajectory exceeds the bridge point capacity");
-      validate_start(initial, result.trajectory, .0005);
-      check();
-      send_block(false, false);
-      RCLCPP_INFO(get_logger(),
-                  "【双臂抓取 · 首块提交】block=1 ｜ points %zu ｜ 用时 %.1f 毫秒"
-                  "（scene %.1f ｜ prepick %.1f ｜ descend %.1f ｜ approach验收 %.1f）",
-                  result.trajectory.points.size(), elapsed_ms(started), scene_ms,
-                  plan.approach_ms, plan.descent_ms, approach_accept_ms);
-    }
-
-    stage("close", group);
-    const auto close_started = Clock::now();
-    if (const double closing_time = gripper_time(close); closing_time > 0.) {
-      auto path = gripper_trajectory(names, current, grippers[0], close[0], closing_time,
-                                     planner->settings.dt);
-      overlay_gripper(path, grippers[1], current.at(grippers[1]), close[1], closing_time);
-      append_hold(path, parameter<double>("gripper_wait_time", 1.));
-      accept(std::move(path), current, objects, /*environment=*/false);
-    }
-    const double close_ms = elapsed_ms(close_started);
-
-    stage("lift", group);
-    const auto lift_started = Clock::now();
-    const auto grasp_state = robot->forward(current);
-    for (auto &object : objects)
-      object.in_tool = grasp_state.at(robot->profile.tools.at(object.group)).inverse() * object.source_pose;
-    restore.set_payloads(objects);
-    publish_goals("dual_lift", lifts);
-    accept(arm_path(planner->interpolate_both(current, lifts)), current, {}, /*environment=*/false);
-    const double lift_ms = elapsed_ms(lift_started);
-
-    stage("validate", group);
-    result.trajectory = concatenate(result.trajectories);
-    validate_dynamics(result.trajectory, arm, dynamics);
-    if (result.trajectory.points.size() > 5000)
-      throw std::runtime_error("dual pick trajectory exceeds the bridge point capacity");
-    result.trajectory.header.frame_id = base;
-    result.trajectory.header.stamp =
-        block_revision ? stream_stamp : builtin_interfaces::msg::Time(now());
-    publish(group, initial, result.trajectory, false);
-    check();
-    if (goal.publish_trajectory) {
-      if (!block_revision) {
-        validate_start(initial, result.trajectory, .0005);
-        check();
-      }
-      record_held_payloads(std::move(objects), [&] {
-        if (stream_blocks) {
-          send_block(true, false);
-        } else {
-          interfaces::msg::TrajectoryBlock block;
-          block.task_id = task_id;
-          block.block_index = 1;
-          block.final = true;
-          block.trajectory = result.trajectory;
-          block_pub_->publish(block);
-        }
-      });
-      restore.keep_payloads();
-      result.trajectory_published = true;
-    }
-    RCLCPP_INFO(get_logger(),
-                "【双臂抓取 · 完成】总耗时 %.1f 毫秒 ｜ prepick+descend %.1f ｜ close %.1f ｜ lift %.1f ｜ points %zu ｜ 分块 %u",
-                elapsed_ms(started), contact_approach_ms, close_ms, lift_ms, result.trajectory.points.size(),
-                block_revision);
-    result.stage = "ready";
-    result.failed_group.clear();
-    result.success = true;
-    result.message = goal.publish_trajectory ? "dual pick submitted to bridge" : "dual pick plan ready";
-  } catch (const std::exception &error) {
-    result.message = error.what();
-    if (block_revision && stream_blocks) {
-      try {
-        send_block(true, true);
-      } catch (const std::exception &cancel_error) {
-        RCLCPP_ERROR(get_logger(), "Failed to publish dual pick cancellation: %s",
-                     cancel_error.what());
-      }
-    }
-    RCLCPP_ERROR(get_logger(), "【双臂抓取】失败 ｜ %s ｜ %s ｜ %s", result.stage.c_str(),
-                 result.failed_group.c_str(), result.message.c_str());
-  }
-  return result;
-}
-
-interfaces::action::DualPlace::Result PlanningNode::dual_place(
-    const interfaces::action::DualPlace::Goal &goal, const std::string &task_id,
-    const std::function<bool()> &stopped,
-    const std::function<void(const std::string &, const std::string &, const std::string &)> &feedback) {
-  interfaces::action::DualPlace::Result result;
-  const auto started = Clock::now();
-  const std::string group = "both_arms";
-  const std::array<std::string, 2> sides{"left_arm", "right_arm"};
-  const std::array<const interfaces::msg::PlaceTask *, 2> tasks{&goal.left, &goal.right};
-  std::array<std::string, 2> grippers;
-  std::array<double, 2> open{};
-  std::map<std::string, Transform> preplaces, places, retreats;
-  const bool stream_blocks = goal.publish_trajectory && !task_id.empty();
-  uint32_t block_revision = 0;
-  builtin_interfaces::msg::Time stream_stamp;
-  auto send_block = [&](bool final, bool cancel) {
-    if (!stream_blocks) return;
-    if (block_revision == 0) stream_stamp = now();
-    interfaces::msg::TrajectoryBlock block;
-    block.task_id = task_id;
-    block.block_index = ++block_revision;
-    block.final = final;
-    block.cancel = cancel;
-    result.trajectory.header.frame_id = base;
-    result.trajectory.header.stamp = stream_stamp;
-    block.trajectory = result.trajectory;
-    block_pub_->publish(block);
-  };
-  auto check = [&] {
-    if (stopped()) throw std::runtime_error("dual place cancelled or timed out");
-  };
-  auto stage = [&](const std::string &name, const std::string &side) {
-    result.stage = name;
-    result.failed_group = side;
-    check();
-    feedback(name, side, "planning");
-  };
-
-  try {
-    stage("prepare", group);
-    if (cloud_mode_ != "mesh") throw std::invalid_argument("dual place requires pointcloud_collision=mesh");
-    if (execution->active() || (goal.publish_trajectory && execution->enabled()))
-      throw std::invalid_argument("dual place publishing requires an idle SDK bridge mode");
-    Payloads placed;
-    for (size_t i = 0; i < sides.size(); ++i) {
-      const auto &side = sides[i];
-      const auto &task = *tasks[i];
-      result.failed_group = side;
-      const auto held = std::find_if(held_payloads_.begin(), held_payloads_.end(),
-                                    [&](const Payload &object) { return object.group == side; });
-      if (held == held_payloads_.end())
-        throw std::invalid_argument("dual place requires a registered held object on " + side);
-      if (task.group_name != side || !task.waypoints.empty() || !task.end_pose.type.empty() ||
-          !task.end_pose.joint_positions.empty() || !task.end_pose.pose.header.frame_id.empty())
-        throw std::invalid_argument("dual place requires the fixed arm and empty waypoints/end_pose");
-      grippers[i] = robot->profile.grippers.at(side);
-      open[i] = task.open_position;
-      const auto [lower, upper] = robot->limits.at(grippers[i]);
-      if (!(open[i] >= lower && open[i] <= upper))
-        throw std::invalid_argument("dual place gripper target outside URDF limits");
-      const auto &tool = robot->profile.tools.at(side);
-      const auto reference = in_base(task.tool_pose);
-      const auto place = compose(reference, task.place_pose, task.in_base_frame);
-      const auto preplace = compose(reference, task.preplace_in_target, task.in_base_frame);
-      const auto retreat = compose(reference, task.retreat_in_target, task.in_base_frame);
-      const double descent = (preplace.translation() - place.translation()).norm();
-      const double rise = (retreat.translation() - place.translation()).norm();
-      if (descent < .001 || descent > .5 || rise < .001 || rise > .5)
-        throw std::invalid_argument("dual place contact paths must be between 1mm and 0.5m");
-      preplaces.emplace(tool, preplace);
-      places.emplace(tool, place);
-      retreats.emplace(tool, retreat);
-      placed.push_back(*held);
-    }
-    if ((places.begin()->second.translation() - places.rbegin()->second.translation()).norm() < .001)
-      throw std::invalid_argument("dual place requires two distinct destinations");
-
-    stage("scene", group);
-    const auto scene_started = Clock::now();
-    RestoreWorld restore{planner.get(), get_logger(), {}, std::nullopt};
-    const auto cloud = select_cloud(CloudFreshness::WaitForPickPlace, true);
-    check();
-    prepare_world(group, cloud);
-    restore.capture();
-    check();
-    const auto initial = state(true);
-    auto current = initial;
-    const auto &arm = robot->profile.groups.at(group);
-    auto names = robot->full_joint_names;
-    names.erase(std::remove_if(names.begin(), names.end(),
-                               [](const std::string &name) { return name.rfind("Wheel", 0) == 0; }),
-                names.end());
-    const auto dynamics = planner->dynamic_limits(group);
-    double release_time = 0.;
-    for (size_t i = 0; i < grippers.size(); ++i) {
-      const double delta = open[i] - current.at(grippers[i]);
-      if (delta < -1e-8) {
-        result.failed_group = sides[i];
-        throw std::invalid_argument("dual place release target would close the gripper");
-      }
-      if (delta > 1e-8) {
-        const auto [lower, upper] = robot->limits.at(grippers[i]);
-        release_time = std::max(release_time, robot->gripper_duration(grippers[i], upper, lower));
-      } else {
-        open[i] = current.at(grippers[i]);
-      }
-    }
-    const double scene_ms = elapsed_ms(scene_started);
-
-    auto accept = [&](Trajectory trajectory, const Payloads &targets, bool environment,
-                      bool already_validated = false) {
-      const double scale = retime_dynamics(trajectory, arm, dynamics);
-      if (!already_validated || scale > 1.)
-        planner->validate(group, current, trajectory, true, std::nullopt, true, targets, environment);
-      const auto &end = trajectory.points.back().positions;
-      for (size_t i = 0; i < names.size(); ++i) current[names[i]] = end[i];
-      result.trajectory_stages.push_back(result.stage);
-      result.trajectories.push_back(std::move(trajectory));
-    };
-    auto arm_path = [&](PlanResult part) {
-      if (!part.success) throw std::runtime_error(part.message);
-      auto path = expand_trajectory(part.trajectory, names, current);
-      for (auto *point : {&path.points.front(), &path.points.back()}) {
-        point->velocities.assign(names.size(), 0.);
-        point->accelerations.assign(names.size(), 0.);
-      }
-      return path;
-    };
-
-    stage("preplace", group);
-    publish_goals("dual_preplace", preplaces);
-    const auto approach_started = Clock::now();
-    auto plan = planner->plan_contact_approach(group, current, preplaces, places, {}, check);
-    const double contact_approach_ms = elapsed_ms(approach_started);
-    const auto accept_approach_started = Clock::now();
-    accept(arm_path(std::move(plan.approach)),
-           {}, /*environment=*/true);
-    const double approach_accept_ms = elapsed_ms(accept_approach_started);
-    stage("descend", group);
-    publish_goals("dual_place", places);
-    accept(arm_path(std::move(plan.descent)), {}, /*environment=*/false,
-           /*already_validated=*/true);
-
-    if (stream_blocks) {
-      result.trajectory = concatenate(result.trajectories);
-      validate_dynamics(result.trajectory, arm, dynamics);
-      if (result.trajectory.points.size() > 5000)
-        throw std::runtime_error("dual place trajectory exceeds the bridge point capacity");
-      validate_start(initial, result.trajectory, .0005);
-      check();
-      send_block(false, false);
-      RCLCPP_INFO(get_logger(),
-                  "【双臂放置 · 首块提交】block=1 ｜ points %zu ｜ 用时 %.1f 毫秒"
-                  "（scene %.1f ｜ preplace %.1f ｜ descend %.1f ｜ approach验收 %.1f）",
-                  result.trajectory.points.size(), elapsed_ms(started), scene_ms,
-                  plan.approach_ms, plan.descent_ms, approach_accept_ms);
-    }
-
-    stage("release", group);
-    const auto release_started = Clock::now();
-    if (release_time > 0.) {
-      auto path = gripper_trajectory(names, current, grippers[0], open[0], release_time,
-                                     planner->settings.dt);
-      overlay_gripper(path, grippers[1], current.at(grippers[1]), open[1], release_time);
-      append_hold(path, parameter<double>("gripper_wait_time", 1.));
-      accept(std::move(path), {}, /*environment=*/false);
-    }
-    const double release_ms = elapsed_ms(release_started);
-
-    stage("retreat", group);
-    const auto retreat_started = Clock::now();
-    const auto release_state = robot->forward(current);
-    for (auto &object : placed)
-      object.source_pose = release_state.at(robot->profile.tools.at(object.group)) * object.in_tool;
-    restore.set_payloads({});
-    publish_goals("dual_retreat", retreats);
-    // 脱离接触时仍检查两个已放物体，只有各自的接触指尖可贴近。
-    accept(arm_path(planner->interpolate_both(current, retreats)), placed, /*environment=*/false);
-    const double retreat_ms = elapsed_ms(retreat_started);
-
-    stage("validate", group);
-    result.trajectory = concatenate(result.trajectories);
-    validate_dynamics(result.trajectory, arm, dynamics);
-    if (result.trajectory.points.size() > 5000)
-      throw std::runtime_error("dual place trajectory exceeds the bridge point capacity");
-    result.trajectory.header.frame_id = base;
-    result.trajectory.header.stamp =
-        block_revision ? stream_stamp : builtin_interfaces::msg::Time(now());
-    publish(group, initial, result.trajectory, false);
-    check();
-    if (goal.publish_trajectory) {
-      if (!block_revision) {
-        validate_start(initial, result.trajectory, .0005);
-        check();
-      }
-      record_held_payloads({}, [&] {
-        if (stream_blocks) {
-          send_block(true, false);
-        } else {
-          interfaces::msg::TrajectoryBlock block;
-          block.task_id = task_id;
-          block.block_index = 1;
-          block.final = true;
-          block.trajectory = result.trajectory;
-          block_pub_->publish(block);
-        }
-      });
-      restore.keep_payloads();
-      result.trajectory_published = true;
-    }
-    RCLCPP_INFO(get_logger(),
-                "【双臂放置 · 完成】总耗时 %.1f 毫秒 ｜ preplace+descend %.1f ｜ release %.1f ｜ retreat %.1f ｜ points %zu ｜ 分块 %u",
-                elapsed_ms(started), contact_approach_ms, release_ms, retreat_ms, result.trajectory.points.size(),
-                block_revision);
-    result.stage = "ready";
-    result.failed_group.clear();
-    result.success = true;
-    result.message = goal.publish_trajectory ? "dual place submitted to bridge" : "dual place plan ready";
-  } catch (const std::exception &error) {
-    result.message = error.what();
-    if (block_revision && stream_blocks) {
-      try {
-        send_block(true, true);
-      } catch (const std::exception &cancel_error) {
-        RCLCPP_ERROR(get_logger(), "Failed to publish dual place cancellation: %s",
-                     cancel_error.what());
-      }
-    }
-    RCLCPP_ERROR(get_logger(), "【双臂放置】失败 ｜ %s ｜ %s ｜ %s", result.stage.c_str(),
-                 result.failed_group.c_str(), error.what());
-  }
-  return result;
-}
-
-TaskResult PlanningNode::move_lever(
-    const interfaces::action::CloseLever::Goal &goal, const std::string &task_id,
-    const std::function<bool()> &stopped,
-    const std::function<void(const std::string &, const std::string &)> &feedback) {
-  TaskResult result;
-  const bool opening = goal.sweep_rad < 0.;
-  const std::string action = opening ? "open_lever" : "close_lever";
-  auto stage = [&](const std::string &name) {
-    if (stopped()) throw std::runtime_error("lever motion cancelled or timed out");
-    result.stage = name;
-    feedback(name, "planning");
-  };
-  try {
-    stage("prepare_" + action);
-    const std::string group = "left_arm";
-    if (execution->active() || (goal.publish_trajectory && execution->enabled()))
-      throw std::invalid_argument("lever motion requires an idle SDK bridge");
-    if (!held_payloads_.empty())
-      throw std::invalid_argument("release and clear the attached payload before moving the lever");
-    if (goal.contact_start.header.frame_id != base)
-      throw std::invalid_argument("lever contact and pivot must use the planning base frame");
-    const auto contact = in_base(goal.contact_start);
-    const Eigen::Vector3d finger(goal.contact_in_ee.x, goal.contact_in_ee.y, goal.contact_in_ee.z);
-    const Eigen::Vector2d pivot(goal.pivot.x, goal.pivot.y);
-    const double radius = (contact.translation().head<2>() - pivot).norm();
-    if (!pivot.allFinite() || !finger.allFinite() || !(radius >= .03 && radius <= .12) ||
-        !(std::abs(goal.sweep_rad) <= std::acos(-1.)) ||
-        !(goal.gripper_position >= -.042 && goal.gripper_position <= 0.))
-      throw std::invalid_argument("invalid lever geometry or gripper position");
-
-    update_world(group, CloudFreshness::WaitForPickPlace, true);
-    const auto initial = state(true);
-    const auto gripper = robot->profile.grippers.at(group);
-    const double gripper_start = initial.at(gripper);
-    const bool move_gripper = gripper_start != goal.gripper_position;
-    const auto [closed, open] = robot->limits.at(gripper);
-    const double gripper_time = robot->gripper_duration(gripper, open, closed);
-    const auto &arm_joints = robot->profile.groups.at(group);
-    const auto limits = planner->dynamic_limits(group);
-    auto names = arm_joints;
-    names.push_back(gripper);
-    const Eigen::Vector3d shift = contact.linear() * finger;
-    Transform start = contact;
-    start.translation() -= shift;
-    Transform above = start;
-    above.translation().z() += .08;
-    const Eigen::Vector2d tcp_pivot = pivot - shift.head<2>();
-    const auto &tool = robot->profile.tools.at(group);
-
-    auto current = initial;
-    std::vector<std::string> stage_summary;
-    auto append = [&](PlanResult part, bool stop_at_ends = false) {
-      if (!part.success) throw std::runtime_error(part.message);
-      auto trajectory = expand_trajectory(part.trajectory, names, current);
-      if (stop_at_ends) {
-        for (auto *stop : {&trajectory.points.front(), &trajectory.points.back()}) {
-          stop->velocities.assign(names.size(), 0.);
-          stop->accelerations.assign(names.size(), 0.);
-        }
-      }
-      const auto before = seconds(trajectory.points.back().time_from_start);
-      if (retime_dynamics(trajectory, arm_joints, limits) > 1.)
-        RCLCPP_INFO(get_logger(), "【拨杆 · 分段定时】%s %.3f s → %.3f s", result.stage.c_str(),
-                    before, seconds(trajectory.points.back().time_from_start));
-      const double final_s = seconds(trajectory.points.back().time_from_start);
-      std::ostringstream note;
-      note << std::fixed << std::setprecision(3) << result.stage << "=" << final_s << "s";
-      const auto limit_pos = part.message.find("limit=");
-      if (limit_pos != std::string::npos) note << '[' << part.message.substr(limit_pos) << ']';
-      stage_summary.push_back(note.str());
-      const auto &endpoint = trajectory.points.back().positions;
-      for (size_t i = 0; i < names.size(); ++i) current[names[i]] = endpoint[i];
-      result.trajectory_stages.push_back(result.stage);
-      result.trajectories.push_back(std::move(trajectory));
-    };
-
-    stage("approach_above_lever");
-    const auto current_tool = robot->tool(initial, group);
-    if ((current_tool.translation() - above.translation()).norm() > .001 ||
-        Eigen::Quaterniond(current_tool.linear()).angularDistance(Eigen::Quaterniond(above.linear())) > .01) {
-      append(planner->plan_pose(group, initial, {{tool, above}}), true);
-      auto &approach = result.trajectories.back();
-      if (move_gripper) {
-        const double scale = std::max(1., gripper_time / seconds(approach.points.back().time_from_start));
-        if (scale > 1.) stretch_trajectory(approach, scale);
-        // Close at the stationary approach endpoint, where the bridge waits for feedback.
-        overlay_gripper(approach, gripper, gripper_start, goal.gripper_position,
-                        seconds(approach.points.back().time_from_start));
-      }
-    } else if (move_gripper) {
-      result.trajectory_stages.push_back(result.stage);
-      result.trajectories.push_back(
-          gripper_trajectory(names, initial, gripper, goal.gripper_position, gripper_time,
-                             planner->settings.dt));
-    }
-    if (!result.trajectories.empty())
-      planner->validate(group, initial, result.trajectories.back(), /*collision=*/true,
-                        std::nullopt, /*mesh_along_path=*/true);
-    current[gripper] = goal.gripper_position;
-    stage("descend_to_lever");
-    append(planner->interpolate(group, current, above, start));
-
-    stage("sweep_" + action);
-    append(planner->interpolate_arc(group, current, start, tcp_pivot, goal.sweep_rad));
-
-    stage("lift_after_lever");
-    const auto lift_start = robot->tool(current, group);
-    auto lift_end = lift_start;
-    lift_end.translation().z() += .10;
-    append(planner->interpolate(group, current, lift_start, lift_end));
-
-    stage("validate_lever_trajectory");
-    result.trajectory = concatenate(result.trajectories);
-    // The approach is collision-checked above; preserve the accepted stage timings here.
-    planner->validate(group, initial, result.trajectory, /*collision=*/false);
-    {
-      std::string joined;
-      for (size_t i = 0; i < stage_summary.size(); ++i) {
-        if (i) joined += " | ";
-        joined += stage_summary[i];
-      }
-      RCLCPP_INFO(get_logger(), "【%s拨杆 · 分段】%s ｜ 总时长 %.3f s",
-                  opening ? "开" : "关", joined.c_str(),
-                  seconds(result.trajectory.points.back().time_from_start));
-    }
-
-    stage(action + "_ready");
-    publish(group, initial, result.trajectory, false);
-    if (stopped()) throw std::runtime_error("lever motion cancelled or timed out");
-    if (goal.publish_trajectory) {
-      validate_start(initial, result.trajectory, .0005);
-      interfaces::msg::TrajectoryBlock block;
-      block.task_id = task_id;
-      block.block_index = 1;
-      block.final = true;
-      result.trajectory.header.frame_id = base;
-      result.trajectory.header.stamp = now();
-      block.trajectory = result.trajectory;
-      block_pub_->publish(block);
-    }
-    result.success = true;
-    result.message = goal.publish_trajectory ? "lever trajectory published" : "lever plan ready";
-  } catch (const std::exception &error) {
-    result.message = error.what();
-    RCLCPP_ERROR(get_logger(), "【%s拨杆】失败 ｜ %s ｜ %s", opening ? "开" : "关",
-                 result.stage.c_str(), error.what());
-  }
-  return result;
-}
 }  // namespace curobo_ros_cpp

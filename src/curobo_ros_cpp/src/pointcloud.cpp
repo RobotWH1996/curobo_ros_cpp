@@ -85,22 +85,7 @@ PreparedCloud prepare_cloud(const sensor_msgs::msg::PointCloud2 &message, const 
   if (message.row_step < static_cast<size_t>(message.width) * message.point_step ||
       message.data.size() < static_cast<size_t>(message.row_step) * message.height)
     throw std::runtime_error("truncated PointCloud2 data");
-  std::vector<Point> sensor_points;
-  std::vector<bool> labels;
-  for (uint32_t row = 0; row < message.height; ++row)
-    for (uint32_t column = 0; column < message.width; ++column) {
-      const auto *data = message.data.data() + static_cast<size_t>(row) * message.row_step +
-                         column * message.point_step;
-      Point point(float_value(data + fields.at("x")->offset, message.is_bigendian),
-                  float_value(data + fields.at("y")->offset, message.is_bigendian),
-                  float_value(data + fields.at("z")->offset, message.is_bigendian));
-      if (!point.allFinite()) continue;
-      if (settings.filter &&
-          (point.norm() <= settings.min_range || point.norm() >= settings.max_range))
-        continue;
-      sensor_points.push_back(point);
-      labels.push_back(protected_label(data, label, message.is_bigendian));
-    }
+  const auto x = fields.at("x")->offset, y = fields.at("y")->offset, z = fields.at("z")->offset;
   auto inside = [&](const Point &point) {
     if ((point.cast<double>().array() < settings.lower.array()).any() ||
         (point.cast<double>().array() > settings.upper.array()).any())
@@ -114,11 +99,24 @@ PreparedCloud prepare_cloud(const sensor_msgs::msg::PointCloud2 &message, const 
   // 同体素可能同时包含本体和环境，选代表点前先判断所有裁剪后的点。
   std::vector<Point> cropped;
   std::vector<bool> cropped_labels;
-  for (size_t i = 0; i < sensor_points.size(); ++i) {
-    const Point point = (to_base * sensor_points[i].cast<double>()).cast<float>();
-    if (!inside(point)) continue;
-    cropped.push_back(point);
-    cropped_labels.push_back(labels[i]);
+  cropped.reserve(output.raw_count);
+  cropped_labels.reserve(output.raw_count);
+  const bool in_base = to_base.matrix().isIdentity(0.);
+  for (uint32_t row = 0; row < message.height; ++row) {
+    const auto *data = message.data.data() + static_cast<size_t>(row) * message.row_step;
+    for (uint32_t column = 0; column < message.width; ++column, data += message.point_step) {
+      Point point(float_value(data + x, message.is_bigendian),
+                  float_value(data + y, message.is_bigendian),
+                  float_value(data + z, message.is_bigendian));
+      if (!point.allFinite()) continue;
+      if (settings.filter &&
+          (point.norm() <= settings.min_range || point.norm() >= settings.max_range))
+        continue;
+      if (!in_base) point = (to_base * point.cast<double>()).cast<float>();
+      if (!inside(point)) continue;
+      cropped.push_back(point);
+      cropped_labels.push_back(protected_label(data, label, message.is_bigendian));
+    }
   }
   output.cropped_count = cropped.size();
   output.crop_ms = elapsed_ms(started);
@@ -228,8 +226,9 @@ curobo::robot::Mesh voxel_mesh(const std::vector<Point> &points, double pitch) {
                                    static_cast<float>(origin.y() + key[1] * pitch),
                                    static_cast<float>(origin.z() + key[2] * pitch)});
       }
-      mesh.triangles.push_back({indices[0], indices[1], indices[2]});
-      mesh.triangles.push_back({indices[0], indices[2], indices[3]});
+      // Warp uses face orientation to distinguish occupied voxels from free space.
+      mesh.triangles.push_back({indices[0], indices[2], indices[1]});
+      mesh.triangles.push_back({indices[0], indices[3], indices[2]});
     }
   return mesh;
 }

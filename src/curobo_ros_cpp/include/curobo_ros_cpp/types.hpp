@@ -122,6 +122,15 @@ struct Timing {
   double trajopt_ms = 0.;   // 轨迹优化
   double check_ms = 0.;     // FCL 或 GPU 碰撞验收
   int attempts = 0;         // 实际求解次数。接触插补为 0
+
+  Timing &operator+=(const Timing &part) {
+    ik_ms += part.ik_ms;
+    graph_ms += part.graph_ms;
+    trajopt_ms += part.trajopt_ms;
+    check_ms += part.check_ms;
+    attempts += part.attempts;
+    return *this;
+  }
 };
 
 // 一次规划的结果。失败时 trajectory 可能为空，原因写在 message。

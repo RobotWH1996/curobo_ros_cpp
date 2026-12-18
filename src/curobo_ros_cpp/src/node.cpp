@@ -14,6 +14,10 @@
 #include "curobo_ros_cpp/held_state.hpp"
 namespace curobo_ros_cpp {
 namespace {
+constexpr int kPickPlaceCloudWaitMs = 1000;
+constexpr size_t kSceneCloudHistoryFrames = 128;
+constexpr size_t kSceneCloudHistoryBytes = 64 * 1024 * 1024;
+
 // 单路点的原轨迹能通过重定时预检就直接使用，否则仍走常规重定时。
 Trajectory prepare_opt_trajectory(std::vector<Trajectory> &parts,
                                   const std::vector<std::string> &joints,
@@ -102,7 +106,9 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
   robot = std::make_unique<RobotModel>(
       (geometry / "robot.urdf").string(), (geometry / "robot.yml").string(),
       share + "/config/robots/" + id + ".yaml", share + "/config", geometry.string(),
-      load_self_filter_spheres ? std::optional{cloud_settings_.self_filter_padding} : std::nullopt);
+      load_self_filter_spheres ? std::optional{cloud_settings_.self_filter_padding} : std::nullopt,
+      parameter<double>("environment_clearance_m", 0.));
+  RCLCPP_INFO(get_logger(), "【环境】附加净空 %.2f mm", 1000. * robot->environment_clearance_m);
   // Lycus 的只读轮关节不随机械臂轨迹下发，保留既有默认姿态处理。
   for (const auto &name : robot->required_joint_names)
     if (name.rfind("Wheel", 0) != 0) planning_joints_.insert(name);
@@ -149,7 +155,7 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
     throw std::invalid_argument("mpc_collision_activation_distance must be finite and positive");
   RCLCPP_INFO(get_logger(), "【MPC】环境碰撞激活距离 %.3f m",
               settings.mpc_collision_activation_distance);
-  settings.graph = parameter<std::string>("trajopt_graph_planner", "rrt");
+  settings.graph = parameter<std::string>("trajopt_graph_planner", "none");
   settings.cuda_graph = parameter<bool>("use_cuda_graph", true);
   settings.vertical = parameter<bool>("keep_tool_z_vertical", true);
   settings.dt = parameter<double>("interpolation_dt", .02);
@@ -267,9 +273,11 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
         if (store_history) cloud_ready_.notify_all();
       },
       subscription_options);
-  if (pointcloud_mode_ != PointCloudMode::Off)
+  if (pointcloud_mode_ != PointCloudMode::Off) {
+    auto cloud_qos = rclcpp::SensorDataQoS();
+    if (parameter<bool>("pointcloud_reliable", false)) cloud_qos.reliable().keep_last(16);
     cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-        parameter<std::string>("pointcloud_topic", "/all_points"), rclcpp::SensorDataQoS(),
+        parameter<std::string>("pointcloud_topic", "/all_points"), cloud_qos,
         [this](sensor_msgs::msg::PointCloud2::SharedPtr message) {
           {
             std::lock_guard<std::mutex> guard(input_mutex_);
@@ -278,14 +286,40 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
             const auto current = observe_input_clock();
             if (capture <= 0 || capture > current) return;
             if (payload_change_stamp_ && capture <= *payload_change_stamp_) return;
-            if (cloud_ && capture <= rclcpp::Time(cloud_->header.stamp).nanoseconds()) return;
-            cloud_ = message;
-            cloud_time_ = Clock::now();
-            ++prewarm_epoch_;
+            // The recognition cloud can arrive after a newer ordinary frame.
+            if (!message->data.empty() && message->data.size() <= kSceneCloudHistoryBytes) {
+              if (scene_cloud_history_.try_emplace(capture, message).second) {
+                scene_cloud_history_bytes_ += message->data.size();
+                while (scene_cloud_history_.size() > kSceneCloudHistoryFrames ||
+                       scene_cloud_history_bytes_ > kSceneCloudHistoryBytes) {
+                  const auto oldest = scene_cloud_history_.begin();
+                  scene_cloud_history_bytes_ -= oldest->second->data.size();
+                  scene_cloud_history_.erase(oldest);
+                }
+              }
+            }
+            if (!cloud_ || capture > rclcpp::Time(cloud_->header.stamp).nanoseconds()) {
+              cloud_ = message;
+              cloud_time_ = Clock::now();
+              ++prewarm_epoch_;
+            }
           }
           cloud_ready_.notify_all();
         },
         subscription_options);
+    const auto static_cloud_topic = parameter<std::string>("static_pointcloud_topic", "");
+    if (!static_cloud_topic.empty()) {
+      // 让感知端在发布队列中保留静态识别结果。环境建模只使用完整场景点云。
+      static_cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+          static_cloud_topic, rclcpp::QoS(1).reliable(),
+          [logger = get_logger()](const sensor_msgs::msg::PointCloud2 &message) {
+            const auto capture = rclcpp::Time(message.header.stamp).nanoseconds();
+            RCLCPP_DEBUG(logger, "【场景 · 静态识别结果】stamp_ns=%lld",
+                         static_cast<long long>(capture));
+          },
+          subscription_options);
+    }
+  }
   if (pointcloud_mode_ != PointCloudMode::Off && cloud_settings_.self_filter_mode != "off") {
     std::vector<std::string> views{"input", "removed", "environment"};
     if (cloud_settings_.self_filter_sphere_compare)
@@ -430,6 +464,8 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
           try {
             planner->set_payloads(next);
             record_held_payloads(std::move(next));
+            prepared_handoff_.reset();
+            handoff_parent_.reset();
           } catch (const std::exception &error) {
             planner->set_payloads(held_payloads_);
             response->message = error.what();
@@ -453,6 +489,14 @@ PlanningNode::PlanningNode(const rclcpp::NodeOptions &options)
   add_action<interfaces::action::Place>("place");
   add_action<interfaces::action::CloseLever>("close_lever");
   add_action<interfaces::action::CloseLever>("open_lever");
+  add_action<interfaces::action::DualLever>("dual_open_lever");
+  add_action<interfaces::action::DualLever>("dual_close_lever");
+  add_action<interfaces::action::Handoff>("preplan_handoff");
+  add_action<interfaces::action::Handoff>("dual_handoff");
+  handoff_bridge_sub_ = create_subscription<std_msgs::msg::String>(
+      parameter<std::string>("execution_status_topic", "/inex/execution_status"), 10,
+      [this](const std_msgs::msg::String &message) { observe_handoff_bridge(message); },
+      subscription_options);
   add_action<interfaces::action::PickPlace>("pick_place");
   add_action<interfaces::action::FollowMpc>("follow_mpc");
   RCLCPP_INFO(get_logger(),
@@ -591,22 +635,26 @@ void PlanningNode::run_cloud_prewarm() {
 
     std::unique_lock<std::mutex> op(operation, std::try_to_lock);
     if (!op.owns_lock()) continue;
-    if (busy_.load() || service_busy_.load() || !held_payloads_.empty() ||
-        !planner->payloads().empty())
-      continue;
+    if (busy_.load() || service_busy_.load()) continue;
+    const auto held = held_payloads_;
+    if (held.size() != planner->payloads().size()) continue;
+    const std::string group = held.empty() ? cloud_prewarm_group_ :
+                              held.size() == 1 ? held.front().group : "both_arms";
+    if (!robot->profile.groups.count(group)) continue;
     try {
       const bool uses_mesh_filter = cloud_settings_.self_filter_mode != "off" &&
           (!cloud_settings_.self_filter_use_spheres || cloud_settings_.self_filter_sphere_compare);
       if (uses_mesh_filter) {
         // Mesh filtering shares the FCL query lock. Do not contend with an active request.
-        prepare_world(cloud_prewarm_group_, candidate, /*silent=*/true);
+        if (!held.empty()) continue;
+        prepare_world(group, candidate, CloudFreshness::Latest, /*silent=*/true);
       } else {
         const auto generation = planner->world_generation();
         const auto mode = cloud_mode_;
         op.unlock();
-        auto prepared = prepare_world_cloud(cloud_prewarm_group_, candidate, {}, /*silent=*/true);
+        auto prepared = prepare_world_cloud(group, candidate, held, /*silent=*/true);
         if (!op.try_lock() || busy_.load() || service_busy_.load() ||
-            !held_payloads_.empty() || !planner->payloads().empty() ||
+            held.size() != held_payloads_.size() || held.size() != planner->payloads().size() ||
             generation != planner->world_generation() || mode != cloud_mode_)
           continue;
         const double max_age_ms = parameter<double>("pick_place_cloud_max_age", 2.) * 1000.;
@@ -614,8 +662,22 @@ void PlanningNode::run_cloud_prewarm() {
           std::lock_guard<std::mutex> guard(input_mutex_);
           if (cloud_ != candidate || prewarm_epoch_ != epoch || !cloud_is_fresh(max_age_ms)) continue;
         }
-        if (prepared)
-          commit_world_cloud(cloud_prewarm_group_, candidate, std::move(*prepared), /*silent=*/true);
+        if (prepared) {
+          commit_world_cloud(group, candidate, std::move(*prepared), /*silent=*/true);
+          // A dual request cannot use a single arm's self mask. Prepare it
+          // separately, without changing the active collision scene.
+          if (held.empty() && group != "both_arms" && robot->profile.groups.count("both_arms") &&
+              cached_aligned_) {
+            const auto version = cached_generation_;
+            op.unlock();
+            auto dual = prepare_world_cloud("both_arms", candidate, {}, /*silent=*/true);
+            if (!op.try_lock() || busy_.load() || service_busy_.load() ||
+                !held_payloads_.empty() || !planner->payloads().empty() ||
+                cached_message_ != candidate || !cached_aligned_ || version != cached_generation_ ||
+                version != planner->world_generation()) continue;
+            if (dual && dual->aligned) paired_cloud_ = std::move(dual);
+          }
+        }
       }
       if (cached_aligned_ && cached_message_ == candidate) {
         last_done = candidate;
@@ -687,12 +749,33 @@ void PlanningNode::record_held_payloads(Payloads payloads,
                                         const std::function<void()> &publish_block) {
   save_held_state(held_state_file_, robot->profile, payloads, publish_block);
   held_payloads_ = std::move(payloads);
+  release_endpoint_.clear();
+  released_objects_.clear();
   {
     std::lock_guard<std::mutex> guard(input_mutex_);
     payload_change_stamp_ = observe_input_clock();
+    scene_cloud_history_.clear();
+    scene_cloud_history_bytes_ = 0;
   }
   cached_aligned_ = false;
   RCLCPP_INFO(get_logger(), "【持物确认】%s", held_payload_status().c_str());
+}
+
+void PlanningNode::include_recent_placement(const JointMap &start, RestoreWorld &restore) {
+  if (released_objects_.empty()) return;
+  // 夹爪遮挡时点云可能漏掉刚释放的工件，仅在从原撤离终点继续规划时补入。
+  for (const auto &name : planning_joints_) {
+    const double tolerance = robot->profile.gripper_controllers.count(name) ? .002 : .01;
+    if (std::abs(start.at(name) - release_endpoint_.at(name)) > tolerance) {
+      released_objects_.clear();
+      release_endpoint_.clear();
+      return;
+    }
+  }
+  restore.capture();
+  for (const auto &object : released_objects_)
+    planner->add_placed_object(object.source_pose, object.size);
+  RCLCPP_INFO(get_logger(), "【OPT · 放置后回撤】已补入 %zu 个刚释放的工件盒", released_objects_.size());
 }
 
 int64_t PlanningNode::observe_input_clock() {
@@ -703,6 +786,8 @@ int64_t PlanningNode::observe_input_clock() {
     joint_received_.clear();
     joint_capture_.clear();
     cloud_.reset();
+    scene_cloud_history_.clear();
+    scene_cloud_history_bytes_ = 0;
     // A payload transition from the previous clock epoch predates new-epoch captures.
     if (payload_change_stamp_) payload_change_stamp_ = 0;
   }
@@ -721,7 +806,7 @@ bool PlanningNode::cloud_is_fresh(double max_age_ms) const {
 // 处理一帧点云并写入碰撞场景。更新失败时终止本次规划。
 const PreparedCloud &PlanningNode::update_world(const std::string &group, CloudFreshness freshness,
                                                 bool require_cloud) {
-  return prepare_world(group, select_cloud(freshness, require_cloud));
+  return prepare_world(group, select_cloud(freshness, require_cloud), freshness);
 }
 
 sensor_msgs::msg::PointCloud2::ConstSharedPtr PlanningNode::select_cloud(
@@ -731,7 +816,7 @@ sensor_msgs::msg::PointCloud2::ConstSharedPtr PlanningNode::select_cloud(
   const double max_age_ms = parameter<double>("pick_place_cloud_max_age", 2.) * 1000.;
   sensor_msgs::msg::PointCloud2::SharedPtr cloud;
   if (wait_for_fresh) {
-    const int wait_limit_ms = freshness == CloudFreshness::WaitForPickPlace ? 1000
+    const int wait_limit_ms = freshness == CloudFreshness::WaitForPickPlace ? kPickPlaceCloudWaitMs
                            : parameter<int>("joint_plan_cloud_wait_ms", 5000);
     if (wait_limit_ms < 0)
       throw std::invalid_argument("joint_plan_cloud_wait_ms must be nonnegative");
@@ -799,36 +884,89 @@ sensor_msgs::msg::PointCloud2::ConstSharedPtr PlanningNode::select_cloud(
   return cloud;
 }
 
+sensor_msgs::msg::PointCloud2::ConstSharedPtr PlanningNode::select_scene_cloud(
+    const builtin_interfaces::msg::Time &stamp) {
+  if (pointcloud_mode_ == PointCloudMode::Off)
+    throw std::runtime_error("recognition scene requires pointcloud input");
+  const int64_t capture = stamp.sec * 1'000'000'000LL + stamp.nanosec;
+  if (capture <= 0 || stamp.nanosec >= 1'000'000'000U)
+    throw std::invalid_argument("recognition scene requires a valid capture stamp");
+  const double max_age_ns = parameter<double>("pick_place_cloud_max_age", 2.) * 1e9;
+  if (!std::isfinite(max_age_ns) || max_age_ns <= 0.)
+    throw std::invalid_argument("pick_place_cloud_max_age must be finite and positive");
+  const auto deadline = Clock::now() + std::chrono::milliseconds(kPickPlaceCloudWaitMs);
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud;
+  double age_ms = 0.;
+  {
+    std::unique_lock<std::mutex> lock(input_mutex_);
+    const auto ready = [&] {
+      if (shutdown_ || !rclcpp::ok())
+        throw std::runtime_error("shutdown while waiting for the recognition scene");
+      const auto age = observe_input_clock() - capture;
+      if (age < 0)
+        throw std::invalid_argument("recognition scene stamp is in the future");
+      if (payload_change_stamp_ && capture <= *payload_change_stamp_)
+        throw std::runtime_error("recognition scene predates the current held-object state");
+      if (age > max_age_ns)
+        throw std::runtime_error("recognition scene exceeds pick_place_cloud_max_age");
+      const auto found = scene_cloud_history_.find(capture);
+      if (found == scene_cloud_history_.end()) return false;
+      cloud = found->second;
+      age_ms = age * 1e-6;
+      return true;
+    };
+    if (!cloud_ready_.wait_until(lock, deadline, ready))
+      throw std::runtime_error("pointcloud unavailable: no frame matches recognition stamp " +
+                               std::to_string(capture));
+  }
+  RCLCPP_INFO(get_logger(), "【场景 · 识别同帧】stamp_ns=%lld ｜ 采集年龄 %.1f 毫秒",
+              static_cast<long long>(capture), age_ms);
+  return cloud;
+}
+
 const PreparedCloud &PlanningNode::prepare_world(
     const std::string &group, const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud,
-    bool silent) {
+    CloudFreshness freshness, bool silent) {
   if (!cloud) return cached_cloud_;
-  const bool same_cloud = cached_aligned_ && cached_message_ == cloud && cached_group_ == group &&
+  const bool same_cloud = cached_aligned_ && cached_message_ == cloud &&
                           cached_mode_ == cloud_mode_ &&
                           cached_payload_ == !planner->payloads().empty() &&
                           cached_generation_ == planner->world_generation();
-  if (same_cloud) {
+  if (same_cloud && cached_group_ == group) {
     if (!silent)
       RCLCPP_INFO(get_logger(), "【场景】缓存命中 ｜ 保留 %zu ｜ 耗时 0.0 毫秒",
                   cached_cloud_.points.size());
     return cached_cloud_;
   }
-  auto prepared = prepare_world_cloud(group, cloud, held_payloads_, silent);
+  if (same_cloud && group == "both_arms" && paired_cloud_ && held_payloads_.empty()) {
+    auto prepared = std::move(*paired_cloud_);
+    prepared.started = Clock::now();
+    return commit_world_cloud(group, cloud, std::move(prepared), silent);
+  }
+  auto prepared = prepare_world_cloud(group, cloud, held_payloads_, silent, freshness);
   if (!prepared) return cached_cloud_;
   return commit_world_cloud(group, cloud, std::move(*prepared), silent);
 }
 
 std::optional<PlanningNode::CloudPreparation> PlanningNode::prepare_world_cloud(
     const std::string &group, const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud,
-    const Payloads &held, bool silent) {
+    const Payloads &held, bool silent, CloudFreshness freshness) {
   const auto started = Clock::now();
   const auto capture = rclcpp::Time(cloud->header.stamp).nanoseconds();
   Transform at = Transform::Identity();
   const auto frame = cloud_frame_.empty() ? cloud->header.frame_id : cloud_frame_;
-  if (frame != base)
+  if (frame != base) {
+    // 抓放场景等 TF 覆盖原采集时刻，预热、MPC 和普通规划保留短等待。
+    const bool wait_for_tf = freshness == CloudFreshness::WaitForPickPlace;
     at = tf2::transformToEigen(
         tf_.lookupTransform(base, frame, tf2::TimePoint(std::chrono::nanoseconds(capture)),
-                            tf2::durationFromSec(.025)));
+                            tf2::durationFromSec(wait_for_tf ? .5 : .025)));
+    if (wait_for_tf) {
+      const auto age = now().nanoseconds() - capture;
+      if (age < 0 || age > parameter<double>("pick_place_cloud_max_age", 2.) * 1e9)
+        throw std::runtime_error("pointcloud unavailable: stale or invalid capture time after TF wait");
+    }
+  }
   const double tf_ms = elapsed_ms(started);
   JointMap captured_payload_joints;
   double held_padding = 0.;
@@ -1000,6 +1138,7 @@ const PreparedCloud &PlanningNode::commit_world_cloud(
         prepared.mesh_filter_ms, prepared.mesh_filter_timed_out ? "是" : "否",
         prepared.sphere_filter_ms, prepared.both_removed, prepared.mesh_only.size(),
         prepared.sphere_only.size());
+  paired_cloud_.reset();
   cached_cloud_ = std::move(prepared);
   cached_group_ = group;
   cached_mode_ = cloud_mode_;
@@ -1176,10 +1315,14 @@ void PlanningNode::plan_joint(
                execution->enabled() ? "下发控制器" : "仅规划");
   try {
     if (execution->active()) throw std::runtime_error("execution busy");
+    prepared_handoff_.reset();
+    handoff_parent_.reset();
     execution->clear();
     auto phase_started = Clock::now();
     const auto &cloud = update_world(request->group_name, CloudFreshness::WaitForJointPlan);
     auto initial = state(true), current = initial;
+    RestoreWorld restore{planner.get(), get_logger(), {}, std::nullopt};
+    include_recent_placement(initial, restore);
     RCLCPP_INFO(get_logger(), "【OPT · 场景】输入 %zu 点 ｜ 保留 %zu 点 ｜ %.1f ms",
                 cloud.raw_count, cloud.points.size(), elapsed_ms(phase_started));
     const bool single_waypoint = request->waypoints.size() == 1;
@@ -1262,10 +1405,14 @@ void PlanningNode::plan_pose(const std::shared_ptr<interfaces::srv::PlanPoseGoal
                execution->enabled() ? "下发控制器" : "仅规划");
   try {
     if (execution->active()) throw std::runtime_error("execution busy");
+    prepared_handoff_.reset();
+    handoff_parent_.reset();
     execution->clear();
     auto phase_started = Clock::now();
     const auto &cloud = update_world(request->group_name);
     auto initial = state(true), current = initial;
+    RestoreWorld restore{planner.get(), get_logger(), {}, std::nullopt};
+    include_recent_placement(initial, restore);
     RCLCPP_INFO(get_logger(), "【OPT · 场景】输入 %zu 点 ｜ 保留 %zu 点 ｜ %.1f ms",
                 cloud.raw_count, cloud.points.size(), elapsed_ms(phase_started));
     if (request->waypoints.empty() ||
@@ -1340,7 +1487,9 @@ void PlanningNode::plan_pose(const std::shared_ptr<interfaces::srv::PlanPoseGoal
     }
     const double blend_ms = elapsed_ms(phase_started);
     phase_started = Clock::now();
-    if (!single_waypoint) planner->validate(request->group_name, initial, trajectory);
+    if (!single_waypoint)
+      planner->validate(request->group_name, initial, trajectory, true, std::nullopt,
+                        /*mesh_along_path=*/true);
     const double validation_ms = single_waypoint ? 0. : elapsed_ms(phase_started);
     validate_start(initial, trajectory);
     publish(request->group_name, initial, trajectory, !execution->enabled());
@@ -1451,6 +1600,18 @@ void PlanningNode::add_action(const std::string &name) {
           if (name == "open_lever" ? !(goal->sweep_rad < 0.) : !(goal->sweep_rad > 0.))
             return rclcpp_action::GoalResponse::REJECT;
         }
+        if constexpr (std::is_same_v<Action, interfaces::action::Handoff>) {
+          if (goal->operation != interfaces::action::Handoff::Goal::COMMIT &&
+              (name == "dual_handoff") != (goal->operation == prepare_dual_pick ||
+                                            goal->operation == prepare_dual_close))
+            return rclcpp_action::GoalResponse::REJECT;
+        }
+        if constexpr (std::is_same_v<Action, interfaces::action::DualLever>) {
+          const bool opening = name == "dual_open_lever";
+          const auto matches_direction = [&](double angle) { return opening ? angle < 0. : angle > 0.; };
+          if (!matches_direction(goal->left.sweep_rad) || !matches_direction(goal->right.sweep_rad))
+            return rclcpp_action::GoalResponse::REJECT;
+        }
         if constexpr (!std::is_same_v<Action, interfaces::action::FollowMpc>) {
           if (goal->timeout < 0) return rclcpp_action::GoalResponse::REJECT;
           try {
@@ -1507,9 +1668,11 @@ void PlanningNode::add_action(const std::string &name) {
               }
               check();
               can_cancel_execution = !execution->active();
-              if constexpr (std::is_same_v<Action, interfaces::action::FollowMpc>)
+              if constexpr (std::is_same_v<Action, interfaces::action::FollowMpc>) {
+                prepared_handoff_.reset();
+                handoff_parent_.reset();
                 result = follow_mpc(handle, started);
-              else
+              } else
                 result = run_action<Action>(handle, timeout, started);
             } catch (const std::exception &error) {
               if (can_cancel_execution) execution->cancel();
@@ -1552,50 +1715,75 @@ std::shared_ptr<typename Action::Result> PlanningNode::run_action(
     value->message = message;
     handle->publish_feedback(value);
   };
-  TaskResult outcome;
-  if constexpr (std::is_same_v<Action, interfaces::action::Pick>)
-    outcome = manipulate(&goal->task, nullptr, timeout, cancelled, feedback, started, task_id,
-                         goal->stop_at_pick);
-  else if constexpr (std::is_same_v<Action, interfaces::action::Place>)
-    outcome = manipulate(nullptr, &goal->task, timeout, cancelled, feedback, started, task_id);
-  else if constexpr (std::is_same_v<Action, interfaces::action::CloseLever>) {
-    auto stopped = [&] { return cancelled() || elapsed_ms(started) >= timeout * 1000.; };
-    outcome = move_lever(*goal, task_id, stopped, feedback);
-  }
-  else if constexpr (std::is_same_v<Action, interfaces::action::DualPick> ||
-                     std::is_same_v<Action, interfaces::action::DualPlace>) {
-    auto stopped = [&] { return cancelled() || elapsed_ms(started) >= timeout * 1000.; };
-    auto report = [&](const std::string &stage, const std::string &group, const std::string &message) {
-      auto value = std::make_shared<typename Action::Feedback>();
-      value->stage = stage;
-      value->group_name = group;
-      value->message = message;
-      handle->publish_feedback(value);
-    };
-    auto dual = [&] {
-      if constexpr (std::is_same_v<Action, interfaces::action::DualPick>)
-        return dual_pick(*goal, task_id, stopped, report);
-      else
-        return dual_place(*goal, task_id, stopped, report);
-    }();
+  if constexpr (std::is_same_v<Action, interfaces::action::Handoff>) {
+    return std::make_shared<typename Action::Result>(
+        run_handoff(*goal, task_id, timeout, started, cancelled, feedback));
+  } else {
+    handoff_parent_.reset();
+    prepared_handoff_.reset();
+    TaskResult outcome;
+    if constexpr (std::is_same_v<Action, interfaces::action::Pick>)
+      outcome = manipulate(&goal->task, nullptr, timeout, cancelled, feedback, started, task_id,
+                           goal->stop_at_pick);
+    else if constexpr (std::is_same_v<Action, interfaces::action::Place>)
+      outcome = manipulate(nullptr, &goal->task, timeout, cancelled, feedback, started, task_id);
+    else if constexpr (std::is_same_v<Action, interfaces::action::CloseLever>) {
+      auto stopped = [&] { return cancelled() || elapsed_ms(started) >= timeout * 1000.; };
+      outcome = move_lever(*goal, task_id, stopped, feedback);
+    }
+    else if constexpr (std::is_same_v<Action, interfaces::action::DualPick> ||
+                       std::is_same_v<Action, interfaces::action::DualPlace> ||
+                       std::is_same_v<Action, interfaces::action::DualLever>) {
+      auto stopped = [&] { return cancelled() || elapsed_ms(started) >= timeout * 1000.; };
+      auto report = [&](const std::string &stage, const std::string &group, const std::string &message) {
+        auto value = std::make_shared<typename Action::Feedback>();
+        value->stage = stage;
+        value->group_name = group;
+        value->message = message;
+        handle->publish_feedback(value);
+      };
+      auto dual = [&] {
+        if constexpr (std::is_same_v<Action, interfaces::action::DualPick>)
+          return dual_pick(*goal, task_id, started, stopped, report);
+        else if constexpr (std::is_same_v<Action, interfaces::action::DualPlace>)
+          return dual_place(*goal, task_id, started, stopped, report);
+        else
+          return dual_lever(*goal, task_id, stopped, report);
+      }();
+      if (!rclcpp::ok()) return nullptr;
+      return std::make_shared<typename Action::Result>(std::move(dual));
+    }
+    else
+      outcome = manipulate(&goal->pick, &goal->place, timeout, cancelled, feedback, started, task_id);
+    std::optional<uint8_t> following;
+    if constexpr (std::is_same_v<Action, interfaces::action::CloseLever>) {
+      if (goal->publish_trajectory && goal->sweep_rad < 0.)
+        following = interfaces::action::Handoff::Goal::PREPARE_PICK;
+    } else if constexpr (std::is_same_v<Action, interfaces::action::Place> ||
+                         std::is_same_v<Action, interfaces::action::PickPlace>) {
+      following = interfaces::action::Handoff::Goal::PREPARE_CLOSE;
+    }
+    if (following && outcome.success && outcome.handoff_scene &&
+        !outcome.trajectory.points.empty() && !execution->enabled()) {
+      handoff_parent_ = HandoffParent{task_id, *following, outcome.trajectory.joint_names,
+                                      outcome.trajectory.points.back().positions,
+                                      std::move(outcome.handoff_scene)};
+    }
+    auto result = std::make_shared<typename Action::Result>();
+    result->success = outcome.success;
+    if constexpr (!std::is_same_v<Action, interfaces::action::DualPick> &&
+                  !std::is_same_v<Action, interfaces::action::DualPlace> &&
+                  !std::is_same_v<Action, interfaces::action::DualLever>) {
+      result->execution_requested = outcome.execution_requested;
+      result->execution_completed = outcome.execution_completed;
+    }
+    result->stage = outcome.stage;
+    result->message = outcome.message;
+    result->trajectory = std::move(outcome.trajectory);
+    result->trajectories = std::move(outcome.trajectories);
+    result->trajectory_stages = std::move(outcome.trajectory_stages);
     if (!rclcpp::ok()) return nullptr;
-    return std::make_shared<typename Action::Result>(std::move(dual));
+    return result;
   }
-  else
-    outcome = manipulate(&goal->pick, &goal->place, timeout, cancelled, feedback, started, task_id);
-  auto result = std::make_shared<typename Action::Result>();
-  result->success = outcome.success;
-  if constexpr (!std::is_same_v<Action, interfaces::action::DualPick> &&
-                !std::is_same_v<Action, interfaces::action::DualPlace>) {
-    result->execution_requested = outcome.execution_requested;
-    result->execution_completed = outcome.execution_completed;
-  }
-  result->stage = outcome.stage;
-  result->message = outcome.message;
-  result->trajectory = std::move(outcome.trajectory);
-  result->trajectories = std::move(outcome.trajectories);
-  result->trajectory_stages = std::move(outcome.trajectory_stages);
-  if (!rclcpp::ok()) return nullptr;
-  return result;
 }
 }  // namespace curobo_ros_cpp

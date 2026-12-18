@@ -33,6 +33,12 @@ struct NativePlanner::Group {
   std::vector<FixedJoint> fixed_joints;  // 同步阶段遍历的锁定关节配置
   // names、tool_names、link_names 分别按导出产物的活动关节、工具帧和连杆顺序排列。
   std::vector<std::string> names, tool_names, link_names;
+  struct ProbeLink {
+    std::string name, tool;
+    bool fixed_to_tool = false;
+    std::vector<Eigen::Vector4d> spheres;
+  };
+  std::vector<ProbeLink> probes;
   // nominal_fixed 为原始固定变换，last_fixed 为上次下发的变换。
   // default_position、lower、upper 是活动关节的名义位置和位置下、上限。
   std::vector<float> nominal_fixed, last_fixed, default_position, lower, upper;

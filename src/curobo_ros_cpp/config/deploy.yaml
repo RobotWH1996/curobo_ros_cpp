@@ -5,20 +5,30 @@ curobo_motion_planning_node:
     robot: lycus.yml                    # cuRobo 机器人 YAML，当前为 lycus.yml
     scene_model: ""                     # 静态障碍 YAML。空表示没有盒子和网格；点云另由 pointcloud_mode 决定
     warmup_iterations: 1                # TrajOpt CUDA graph warmup 次数；0 则启动快、第一次规划慢
-    trajopt_prewarm_groups: [left_arm, both_arms]   # 优先预热的 OPT 规划组；其他组首次请求时完成 CUDA 初始化
+    trajopt_prewarm_groups: [left_arm, right_arm, both_arms]   # 优先预热的 OPT 规划组；其他组首次请求时完成 CUDA 初始化
     pick_place_ik_prewarm: true         # Action 就绪前预热插补 IK，不需要点云或关节反馈，不下发命令
-    pick_place_ik_prewarm_modes: [left_arm, both_arms] # 优先准备常用臂，其他臂首次抓放时初始化
+    pick_place_ik_prewarm_modes: [left_arm, right_arm, both_arms] # 优先准备常用臂，其他臂首次抓放时初始化
     pick_place_ik_prewarm_samples: [33, 65] # 常用批次数；65/129 等规格首次使用时初始化
     use_cuda_graph: true                # 是否捕获 CUDA graph；关则调试方便、稳态更慢
     interpolation_dt: 0.02              # 规划结果相邻点的时间间隔，秒。想要点更密就减小
     trajopt_num_seeds: 2                # 并行种子。关节目标各种子相同，1 最快；位姿目标失败多了再调回 4
     trajopt_finetune_attempts: 1        # 先求出一条能走的轨迹后，再尝试缩短时间的次数。0 只求能走
-    trajopt_num_iters: 50               # 每轮 L-BFGS 步数，必须是 25 的倍数。障碍里失败再调回 100
+    trajopt_num_iters: 25               # 初始 L-BFGS 步数上限，与下方首次验收间隔对齐
     trajopt_initial_check_interval: 25  # 初始迭代中每隔多少步做一次早停校验；25 保证碰撞激活距离收敛且复杂障碍自动跑到 trajopt_num_iters
     # 直接轨迹优化失败后，选择优先使用的图搜索算法。
     # rrt：从第 2 次尝试起允许 RRT 回退。若尝试用完且仍有候选关节目标，再试一次 PRM。
     # prm：直接轨迹优化的尝试用完后，使用 PRM 回退。
-    trajopt_graph_planner: rrt
+    # none：仅直接轨迹优化，不进入图搜索。
+    trajopt_graph_planner: none
+    environment_clearance_m: 0.0      # 仅对环境附加的净空，米。根据现场测量配置
+
+    # 拨杆工艺尺寸由夹具决定，单位 m。与通用运动规划参数分开。
+    open_lever_hover_height: 0.08
+    close_lever_hover_height: 0.09
+    lever_lift_height: 0.10
+    open_lever_sweep_speed_scale: 0.5 # 开拨杆接触圆弧速度比例，1.0 为原速
+    close_lever_sweep_speed_scale: 0.5 # 关拨杆接触圆弧速度比例，1.0 为原速
+
     trajopt_interpolation_steps: 2      # OPT 内部 B 样条采样密度，1–32；原默认 4，输出间隔由 interpolation_dt 控制
     trajopt_interpolation_buffer_size: 0  # OPT 稠密验证缓冲大小，0 使用产物默认容量（4000），避免长轨迹被容量截断拒绝
     position_tolerance: 0.005           # 笛卡尔位置成功阈值 (m)，也用于中间笛卡尔路点验收
@@ -62,10 +72,14 @@ curobo_motion_planning_node:
     self_filter_mode: "apply"             # off 不区分本体。observe 只画出被判成本体的点，碰撞仍保留它们。apply 才从碰撞里删掉。改完要重启
     self_filter_geometry: "sphere"       # sphere 使用碰撞球，mesh 使用网格
     self_filter_padding: 0.05           # 网格和碰撞球的额外外扩距离（米）
-    held_object_filter_padding: 0.030          # 持物点云滤除盒每面的外扩（米）
-    held_object_filter_tool_z_offset: -0.020   # 滤除盒中心沿夹爪局部 Z 的偏移（米）
+    # 现场夹具滤除盒标定，仅影响持物点云滤除。未标定的部署两项均默认为零。
+    held_object_filter_padding: 0.030
+    held_object_filter_tool_z_offset: -0.020
+    placed_object_z_offset_m: -0.02      # 单臂、双臂松爪后工件碰撞盒沿 base_link Z 的偏移，米
     self_filter_max_processing_ms: 1500.0 # 一帧本体过滤最多花这么久，毫秒。超时后已确认的本体点仍删除，没查完的点留在障碍里
     pointcloud_topic: /all_points       # 点云话题
+    pointcloud_reliable: true           # /all_points 发布端为 Reliable，保留识别同帧点云
+    static_pointcloud_topic: /static/all_points  # 保留发布队列中的静态结果，完整场景仍取 /all_points
     pointcloud_collision: mesh         # 抓放和路点规划怎么用点云：mesh 是三角网格，voxel 是距离场。跟随始终用网格
     pointcloud_voxel_dims: [2.0, 2.0, 2.0]      # voxel 时盒子边长 (m)，base_link。mesh 时忽略
     pointcloud_voxel_center: [0.2, 0.0, 1.0]    # voxel 时盒子中心 (m)。盒子外的点当作没有障碍
@@ -75,8 +89,8 @@ curobo_motion_planning_node:
     pointcloud_max_range: 3.0           # 离相机远于该值的点丢掉，米。filter_pointcloud 为 false 时不使用
     filter_pointcloud: false            # true 才按上面两个距离删点。体素合并和边界裁剪始终都会做
     # 变到 base_link 后裁剪场景点云。前方和下方包含夹爪扫过的区域。
-    pointcloud_bounds_min: [0.00, -1.15, -0.10]  # xmin, ymin, zmin (m)
-    pointcloud_bounds_max: [1.30, 1.15, 1.90]    # xmax, ymax, zmax (m)
+    pointcloud_bounds_min: [-1.30, -1.30, -0.10]  # xmin, ymin, zmin (m)
+    pointcloud_bounds_max: [1.30, 1.30, 1.90]    # xmax, ymax, zmax (m)
     pointcloud_exclude_boxes: ""        # 基座系里整块丢掉的区域。六个数一组：xmin ymin zmin xmax ymax zmax。真机留空；仿真里的固定夹爪才填到 debug.yaml
     pointcloud_parent_frame: base_link  # 点云变到此系再进规划（应与 base_frame 一致）
     pointcloud_child_frame: auto       # auto 读机器人光学系，未配置或显式留空则用消息 header.frame_id
@@ -100,4 +114,3 @@ curobo_motion_planning_node:
     mpc_target_topic: /curobo/target    # 输入 MpcTarget（左右臂位姿合一条）
     mpc_plan_topic: /curobo/mpc_plan    # 输出 MpcPlan（左右轨迹 + 结果）
     mpc_missing_target_warn_period: 2.0 # 只有一只手有目标时，隔这么久告警一次，秒。缺目标的那只手保持当前末端
-    waypoint_joint_tolerance: 0.1       # 保留实机配置项，当前规划节点未读取
